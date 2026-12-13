@@ -38,7 +38,7 @@ def wait(f):
 
 subprocess.run(["docker", "rm", "-f", NAME], capture_output=True)
 boot = secrets.token_urlsafe(12)
-sh("docker", "run", "-d", "--name", NAME, "-e", f"STALWART_RECOVERY_ADMIN=admin:{boot}", "-p", "127.0.0.1:443:443", "-p", "127.0.0.1::8080", IMAGE)
+sh("docker", "run", "-d", "--name", NAME, "-e", f"STALWART_RECOVERY_ADMIN=admin:{boot}", "-p", "127.0.0.1:443:443", "-p", "127.0.0.1::8080", "-p", "127.0.0.1::25", IMAGE)
 b = "http://" + port("8080")
 res = wait(lambda: jmap(b, "admin", boot, [["x:Bootstrap/set", {"update": {"singleton": {"defaultHostname": HOST, "defaultDomain": DOMAIN, "requestTlsCertificate": False, "generateDkimKeys": False}}}, "0"]]))
 upd = res[0][1]["updated"]["singleton"]
@@ -100,4 +100,4 @@ for i, m in enumerate(msgs):
     imports[str(i)] = {"blobId": up["blobId"], "mailboxIds": {inbox: True}, "keywords": {}}
 r = jmap(base, email, pw, [["Email/import", {"accountId": acct, "emails": imports}, "i"]])
 assert len(r[0][1].get("created", {})) == len(msgs), r
-print(json.dumps({"base": base, "addr": addr, "email": email, "password": pw, "admin_user": admin_user, "admin_pass": admin_pass}))
+print(json.dumps({"base": base, "addr": addr, "smtp": port("25"), "email": email, "password": pw, "admin_user": admin_user, "admin_pass": admin_pass}))

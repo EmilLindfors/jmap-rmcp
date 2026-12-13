@@ -237,6 +237,15 @@ impl MailContext {
         ids: &[String],
         patch: Value,
     ) -> anyhow::Result<Map<String, Value>> {
+        Ok(self.patch_emails_ids(ids, patch).await?.0)
+    }
+
+    /// Like patch_emails, also returning the ids that were updated.
+    async fn patch_emails_ids(
+        &self,
+        ids: &[String],
+        patch: Value,
+    ) -> anyhow::Result<(Map<String, Value>, std::collections::HashSet<String>)> {
         let update: Map<String, Value> = ids.iter().map(|id| (id.clone(), patch.clone())).collect();
         let mut r = Request::new();
         let sid = r.invoke("Email/set", json!({"accountId": self.id, "update": update}));
@@ -249,7 +258,8 @@ impl MailContext {
         if let Some(e) = set_errors([&res.not_updated]) {
             out.insert("errors".into(), e.into());
         }
-        Ok(out)
+        let updated = res.updated.unwrap_or_default().into_keys().collect();
+        Ok((out, updated))
     }
 
     async fn upload(&self, a: &AttachmentInput) -> anyhow::Result<Value> {
@@ -529,13 +539,27 @@ impl MailServer {
         let m = self.mail(d, input.account.as_deref()).await?;
         let list = m.mailboxes().await?;
         let target = find_mailbox(&list, &input.mailbox)?;
-        let mut out = m
-            .patch_emails(&input.ids, json!({"mailboxIds": {target.id.clone(): true}}))
+        // Who the emails came from, for filter suggestions; a failure only costs a suggestion.
+        let sources = match super::filters::sources(&m, &input.ids, &target.id).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::debug!("reading senders of moved emails: {e:#}");
+                vec![]
+            }
+        };
+        let (mut out, updated) = m
+            .patch_emails_ids(&input.ids, json!({"mailboxIds": {target.id.clone(): true}}))
             .await?;
         out.insert(
             "mailbox".into(),
             mailbox_paths(&list)[&target.id].clone().into(),
         );
+        let moved: Vec<_> = sources
+            .into_iter()
+            .filter(|(id, _)| updated.contains(id))
+            .collect();
+        self.learn_moves(&d.user.user_id, &m, moved, &target.id)
+            .await;
         json(&out)
     }
 

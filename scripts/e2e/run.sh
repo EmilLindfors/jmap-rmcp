@@ -40,10 +40,11 @@ grep -q "master key is not the one" "$work/wrongkey.log"
 unset JMAP_MCP_DATABASE_URL
 
 cd "$work"
-cp "$here/mcp.py" .
+cp "$here/mcp.py" "$here/jm.py" .
 python3 "$here/tools_test.py"
 python3 "$here/mrtr_test.py"
 python3 "$here/oauth_test.py"
 python3 "$here/calendar_test.py"
 python3 "$here/changes_test.py"
+python3 "$here/filters_test.py"
 echo "e2e: done"

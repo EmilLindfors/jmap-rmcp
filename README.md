@@ -40,6 +40,7 @@ Both modes serve MCP at `https://<your host>/mcp`.
 | `list_identities` | Sender identities (needs JMAP submission) |
 | `vacation_response` | Read or change the automatic reply (confirmed) |
 | `sieve_scripts` | List, read, validate, save, activate and delete Sieve filters (changes are confirmed) |
+| `suggest_filters` | Rules learned from filing: when three or more emails from the same sender or mailing list were moved to the same folder with `move_emails` within 30 days, proposes a Sieve rule that files them on delivery. Installing one adds it to the active script after confirmation; a declined rule is not suggested again |
 
 Calendar (when the server supports JMAP Calendars):
 
@@ -106,10 +107,19 @@ Tips:
 - A Sieve filter (`sieve_scripts`) can sort bookings into a folder such as "To calendar"; a
   checkpoint with `mailbox: "To calendar"` then sees only those, including emails moved there by hand.
 - The first check reports mail from the last 24 hours (or since `first_check_since`).
+- When mail is often filed by hand, `whats_new` lists `filter_suggestions`: the agent can offer the
+  user a Sieve rule (`suggest_filters`) so the server files such mail itself.
 - Delivery is at least once: an email can come back if a run stops before `mark_handled`. The
   import and create tools refuse duplicates, so handling it twice is harmless.
 - Checkpoints are stored in the database in the data directory (in static and stdio modes too, when
   the data directory is writable; otherwise in memory until the server restarts).
+
+### Filter suggestions and Stalwart's out-of-office reply
+
+Stalwart runs one Sieve script at a time, and keeps the out-of-office reply in a script of its own
+(`managed`) that is active while the reply is on. Installing a suggested rule never edits that
+script: it adds the rule to the user's active script, or to a script named `jmap-rmcp filters`,
+and activates it, which turns the reply off. The confirmation says so when the reply is on.
 
 ## Quick start: static credentials with Stalwart
 

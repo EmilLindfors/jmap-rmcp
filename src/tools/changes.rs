@@ -121,6 +121,8 @@ pub struct MarkHandledInput {
 pub struct Checkpoints {
     db: Option<Arc<Store>>,
     mem: Mutex<HashMap<(String, String, String), String>>,
+    /// Serializes read-modify-write of other per-account state kept beside the checkpoints.
+    pub(super) state_lock: tokio::sync::Mutex<()>,
 }
 
 impl Checkpoints {
@@ -128,6 +130,7 @@ impl Checkpoints {
         Self {
             db,
             mem: Mutex::new(HashMap::new()),
+            state_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -141,7 +144,21 @@ impl Checkpoints {
         account: &str,
         name: &str,
     ) -> anyhow::Result<Option<Checkpoint>> {
-        let data = match &self.db {
+        Ok(match self.load_raw(user, account, name).await? {
+            Some(d) => Some(serde_json::from_str(&d)?),
+            None => None,
+        })
+    }
+
+    /// Saved JSON under a name. Checkpoint names cannot start with '#': those names hold other
+    /// per-account state, such as the moves filter suggestions learn from.
+    pub(super) async fn load_raw(
+        &self,
+        user: &str,
+        account: &str,
+        name: &str,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(match &self.db {
             Some(db) => db.checkpoint(user, account, name).await?,
             None => self
                 .mem
@@ -149,10 +166,6 @@ impl Checkpoints {
                 .unwrap()
                 .get(&key(user, account, name))
                 .cloned(),
-        };
-        Ok(match data {
-            Some(d) => Some(serde_json::from_str(&d)?),
-            None => None,
         })
     }
 
@@ -163,7 +176,17 @@ impl Checkpoints {
         name: &str,
         cp: &Checkpoint,
     ) -> anyhow::Result<()> {
-        let data = serde_json::to_string(cp)?;
+        self.save_raw(user, account, name, serde_json::to_string(cp)?)
+            .await
+    }
+
+    pub(super) async fn save_raw(
+        &self,
+        user: &str,
+        account: &str,
+        name: &str,
+        data: String,
+    ) -> anyhow::Result<()> {
         match &self.db {
             Some(db) => db.save_checkpoint(user, account, name, &data).await,
             None => {
@@ -757,6 +780,12 @@ impl MailServer {
             }
             .into();
             cp.pending = Some(pending);
+        }
+        if let Some(m) = &mail_ctx
+            && let Some(h) = self.filter_hint(&user, m).await
+        {
+            res["filter_suggestions"] = h;
+            notes.push("Mail is often filed by hand: suggest_filters proposes Sieve rules for it; ask the user before installing one.".into());
         }
         if !notes.is_empty() {
             res["notes"] = notes.into();
