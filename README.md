@@ -64,6 +64,17 @@ Contacts (when the server supports JMAP Contacts):
 | `update_contact` | Change a contact; add or remove emails and phones, set or clear the birthday. `add_birthday_event` also puts a yearly all-day birthday in the calendar (once) |
 | `delete_contact` | Delete contacts, after confirmation |
 
+File storage (when the server offers JMAP FileNode, as Stalwart does; the same files are reachable over WebDAV):
+
+| Tool | What it does |
+|---|---|
+| `list_files` | A folder by path (`Documents/Receipts`), with types, sizes and dates |
+| `search_files` | By name (substring or `*` pattern) and/or text in names and contents, within a folder or of one media type |
+| `get_file` | Text inline, images as images, other files as a short-lived signed link |
+| `save_attachment_to_drive` | Copies an email attachment into a folder on the server (the bytes never pass through the assistant), creating the folder if needed. A file of the same name is never overwritten: one of the same size counts as already saved, otherwise the call fails unless `on_conflict` is `rename` |
+| `create_drive_folder`, `move_file` | Organize files and folders |
+| `delete_file` | Delete a file, or a folder (non-empty only with `recursive`), after confirmation |
+
 From an email:
 
 | Tool | What it does |
@@ -165,9 +176,9 @@ What happens when an assistant connects:
 Stalwart supports all of this out of the box: discovery, OAuth with PKCE and dynamic client
 registration. This was tested against Stalwart 1.2.
 
-The bridge asks for the mail, calendars and contacts scopes (those the authorization server
-advertises). Users who connected before calendar and contact support was added must sign in again
-for the calendar and contact tools to work.
+The bridge asks for the mail, calendars, contacts and files scopes (those the authorization server
+advertises). Users who connected before calendar, contact or file support was added must sign in
+again for those tools to work.
 
 Requirements:
 

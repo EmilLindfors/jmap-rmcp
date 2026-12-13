@@ -28,6 +28,8 @@ pub const CAP_CALENDARS: &str = "urn:ietf:params:jmap:calendars";
 pub const CAP_CALENDARS_PARSE: &str = "urn:ietf:params:jmap:calendars:parse";
 pub const CAP_CONTACTS: &str = "urn:ietf:params:jmap:contacts";
 pub const CAP_CONTACTS_PARSE: &str = "urn:ietf:params:jmap:contacts:parse";
+pub const CAP_FILENODE: &str = "urn:ietf:params:jmap:filenode";
+pub const CAP_BLOB: &str = "urn:ietf:params:jmap:blob";
 
 const MAX_RESPONSE_BYTES: usize = 32 << 20;
 
@@ -346,6 +348,13 @@ impl Request {
                 if method == "CalendarEvent/parse" {
                     self.using.insert(CAP_CALENDARS_PARSE);
                 }
+            }
+            "FileNode" => {
+                self.using.insert(CAP_FILENODE);
+            }
+            // Blob/copy is core (RFC 8620); the others are RFC 9404.
+            "Blob" if method != "Blob/copy" => {
+                self.using.insert(CAP_BLOB);
             }
             "AddressBook" | "ContactCard" => {
                 self.using.insert(CAP_CONTACTS);

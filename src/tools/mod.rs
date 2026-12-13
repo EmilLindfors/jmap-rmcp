@@ -9,6 +9,7 @@ mod calendar;
 mod changes;
 mod contacts;
 mod dialog;
+mod drive;
 mod extra;
 mod filters;
 mod import;
@@ -106,6 +107,8 @@ Typical mail flow: list_mailboxes or search_emails, then get_email or get_thread
 To put a booking or invitation from an email into the calendar, or a vCard into the contacts, call import_from_email: \
 it reads .ics/.vcf attachments, and re-importing an updated or cancelled booking updates the same event. \
 When the email has no attachment, read it with get_email and call create_event or create_contact / update_contact.
+To keep a document from an email (receipt, warranty, invoice, school letter), call save_attachment_to_drive with a folder \
+such as Documents/Receipts/2026; search_files and get_file find and read it later (file tools appear when the server has file storage).
 Times: give local times (YYYY-MM-DDTHH:MM) with an IANA time_zone such as Europe/Oslo, or a date for all-day events. \
 For flights, give the departure time in the departure zone and the arrival in end_time_zone.
 create_event and create_contact refuse likely duplicates; search first when unsure. Birthdays go on the contact \
@@ -152,6 +155,7 @@ impl MailServer {
                     jmap::CAP_SIEVE,
                     jmap::CAP_CALENDARS,
                     jmap::CAP_CONTACTS,
+                    jmap::CAP_FILENODE,
                 ] {
                     if !caps.contains(c) && a.client.has_capability(c).await {
                         caps.insert(c);
@@ -185,6 +189,9 @@ impl MailServer {
         }
         if caps.contains(jmap::CAP_CONTACTS) {
             tools.extend(contacts::tools());
+        }
+        if caps.contains(jmap::CAP_FILENODE) {
+            tools.extend(drive::tools());
         }
         if caps.contains(jmap::CAP_CALENDARS) || caps.contains(jmap::CAP_CONTACTS) {
             tools.push(import::import_tool());
@@ -227,6 +234,13 @@ impl MailServer {
             "create_contact" => self.create_contact(d, parse(args)?).await,
             "update_contact" => self.update_contact(d, parse(args)?).await,
             "delete_contact" => self.delete_contact(d, parse(args)?).await,
+            "list_files" => self.list_files(d, parse(args)?).await,
+            "search_files" => self.search_files(d, parse(args)?).await,
+            "get_file" => self.get_file(d, parse(args)?).await,
+            "save_attachment_to_drive" => self.save_attachment_to_drive(d, parse(args)?).await,
+            "create_drive_folder" => self.create_drive_folder(d, parse(args)?).await,
+            "move_file" => self.move_file(d, parse(args)?).await,
+            "delete_file" => self.delete_file(d, parse(args)?).await,
             "import_from_email" => self.import_from_email(d, parse(args)?).await,
             "whats_new" => self.whats_new(d, parse(args)?).await,
             "mark_handled" => self.mark_handled(d, parse(args)?).await,
