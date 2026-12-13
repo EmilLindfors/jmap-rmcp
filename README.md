@@ -1,12 +1,18 @@
 # jmap-rmcp
 
 An MCP server that gives AI assistants (Claude, and any other MCP client) access to a JMAP
-mailbox. It is built for [Stalwart](https://stalw.art) and works with any JMAP server (RFC 8620/8621).
+mailbox, calendars and contacts. It is built for [Stalwart](https://stalw.art) and works with any
+JMAP server (RFC 8620/8621, with JMAP Calendars and JMAP Contacts / RFC 9610 where the server has them).
 It serves MCP over **Streamable HTTP**, so assistants can reach it remotely, or over stdio.
 
 This is a Rust port of [kOlapsis/jmap-mcp](https://github.com/kOlapsis/jmap-mcp) built on the
 official Rust SDK ([rmcp](https://github.com/modelcontextprotocol/rust-sdk)). It keeps the
-upstream tool set, its OAuth bridge and its `JMAP_MCP_*` settings, and adds a static-credentials mode.
+upstream tool set, its OAuth bridge and its `JMAP_MCP_*` settings, and adds a static-credentials
+mode plus calendar and contact tools.
+
+An assistant can, for example, read an airline's booking email and put the flights in the
+calendar (and move or cancel them when the schedule-change email arrives), or add a birthday to a
+contact with a yearly reminder.
 
 ## Two ways to run it
 
@@ -35,6 +41,38 @@ Both modes serve MCP at `https://<your host>/mcp`.
 | `vacation_response` | Read or change the automatic reply (confirmed) |
 | `sieve_scripts` | List, read, validate, save, activate and delete Sieve filters (changes are confirmed) |
 
+Calendar (when the server supports JMAP Calendars):
+
+| Tool | What it does |
+|---|---|
+| `list_calendars` | Calendars with their time zones; which one is the default |
+| `search_events` | Events in a time range (default: the next 30 days) and/or by text, sorted by start |
+| `get_event` | One event in full: participants, links, recurrence, reminders |
+| `create_event` | New event: local times plus an IANA time zone, a separate end time zone for flights, all-day dates, locations, reminders, simple recurrence. Likely duplicates are refused |
+| `update_event` | Move, retitle or change an event; only the fields given change |
+| `delete_event` | Delete events, after confirmation |
+
+Contacts (when the server supports JMAP Contacts):
+
+| Tool | What it does |
+|---|---|
+| `list_address_books` | Address books; which one is the default |
+| `search_contacts` | By text, name or email address |
+| `get_contact` | One contact in full |
+| `create_contact` | New contact with emails, phones, birthday, organization, address, note. A contact with the same email address is not created twice |
+| `update_contact` | Change a contact; add or remove emails and phones, set or clear the birthday. `add_birthday_event` also puts a yearly all-day birthday in the calendar (once) |
+| `delete_contact` | Delete contacts, after confirmation |
+
+From an email:
+
+| Tool | What it does |
+|---|---|
+| `import_from_email` | Reads `.ics` and `.vcf` attachments (or inline invitations) of an email. Events are matched by UID: a new booking is created, a schedule change updates the same event (keeping the user's reminders), an older copy is left alone and a cancellation marks the event cancelled. Imported events are private copies: attendees and organizer are dropped and no invitations or replies are sent. vCards whose email address is already known are reported, not duplicated |
+
+When a booking email has no attachment, the assistant reads it with `get_email` and calls
+`create_event` itself; the server instructions tell it how to give flight times in the departure
+and arrival time zones.
+
 The server only lists the tools the mail server supports. Sending, permanent deletion and
 automatic-reply or filter changes always ask the user first:
 
@@ -42,7 +80,8 @@ automatic-reply or filter changes always ask the user first:
 - with multi-round-trip requests (`input_required`) for clients on protocol `2026-07-28`;
 - otherwise, the tool asks the assistant to show the user what will happen and call again with `confirm: true`.
 
-Email content is labelled as untrusted data in the tool descriptions, to blunt prompt injection.
+Email content, and event or contact text that may come from others, is labelled as untrusted
+data in the tool descriptions, to blunt prompt injection.
 
 ## Quick start: static credentials with Stalwart
 
@@ -87,6 +126,10 @@ What happens when an assistant connects:
 
 Stalwart supports all of this out of the box: discovery, OAuth with PKCE and dynamic client
 registration. This was tested against Stalwart 1.2.
+
+The bridge asks for the mail, calendars and contacts scopes (those the authorization server
+advertises). Users who connected before calendar and contact support was added must sign in again
+for the calendar and contact tools to work.
 
 Requirements:
 
@@ -204,7 +247,16 @@ It runs the following against both modes:
 - every tool;
 - classic elicitation;
 - the 2026-07-28 `input_required` flow;
-- the complete OAuth flow through Stalwart's login.
+- the complete OAuth flow through Stalwart's login;
+- the calendar and contact flow: importing an airline booking, its schedule change and its
+  cancellation, an inline invitation and a vCard; creating events and contacts; birthdays.
+
+Notes on Stalwart:
+
+- Text and email searches go through a full-text index that Stalwart updates a few seconds after
+  each write. Time-range searches are immediate, and the duplicate checks do not rely on the index.
+- Time-range searches do not find yearly events far beyond their first occurrence, so birthday
+  events start on the next birthday rather than in the birth year.
 
 Differences from the Go original:
 

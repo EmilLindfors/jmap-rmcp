@@ -4,6 +4,7 @@ mod backend;
 mod config;
 mod http;
 mod jmap;
+mod jscal;
 mod mailauth;
 mod mailview;
 mod netguard;

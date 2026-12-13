@@ -46,6 +46,7 @@ mailparse = "0.16"
 html2text = "0.15"
 mime_guess = "2"
 tempfile = "3"
+chrono-tz = "0.10"
 
 [dev-dependencies]
 rmcp = { version = "3.13", features = ["client", "transport-streamable-http-client-reqwest"] }

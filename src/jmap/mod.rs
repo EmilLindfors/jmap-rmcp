@@ -24,6 +24,10 @@ pub const CAP_MAIL: &str = "urn:ietf:params:jmap:mail";
 pub const CAP_SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 pub const CAP_VACATION: &str = "urn:ietf:params:jmap:vacationresponse";
 pub const CAP_SIEVE: &str = "urn:ietf:params:jmap:sieve";
+pub const CAP_CALENDARS: &str = "urn:ietf:params:jmap:calendars";
+pub const CAP_CALENDARS_PARSE: &str = "urn:ietf:params:jmap:calendars:parse";
+pub const CAP_CONTACTS: &str = "urn:ietf:params:jmap:contacts";
+pub const CAP_CONTACTS_PARSE: &str = "urn:ietf:params:jmap:contacts:parse";
 
 const MAX_RESPONSE_BYTES: usize = 32 << 20;
 
@@ -164,11 +168,21 @@ impl Client {
 
     /// Returns the primary mail account id.
     pub async fn mail_account(&self) -> anyhow::Result<String> {
+        self.primary_account(CAP_MAIL).await
+    }
+
+    /// Returns the primary account id for a capability (falling back to the mail account, as
+    /// servers that omit an entry keep everything in one account).
+    pub async fn primary_account(&self, cap: &str) -> anyhow::Result<String> {
         let s = self.session().await?;
+        if !s.capabilities.contains_key(cap) {
+            return Err(anyhow!("jmap: the server does not support {cap}"));
+        }
         s.primary_accounts
-            .get(CAP_MAIL)
+            .get(cap)
+            .or_else(|| s.primary_accounts.get(CAP_MAIL))
             .cloned()
-            .ok_or_else(|| anyhow!("jmap: the server has no primary mail account"))
+            .ok_or_else(|| anyhow!("jmap: the server has no primary account for {cap}"))
     }
 
     /// Sends a request and returns the decoded response.
@@ -326,6 +340,18 @@ impl Request {
             }
             "SieveScript" => {
                 self.using.insert(CAP_SIEVE);
+            }
+            "Calendar" | "CalendarEvent" => {
+                self.using.insert(CAP_CALENDARS);
+                if method == "CalendarEvent/parse" {
+                    self.using.insert(CAP_CALENDARS_PARSE);
+                }
+            }
+            "AddressBook" | "ContactCard" => {
+                self.using.insert(CAP_CONTACTS);
+                if method == "ContactCard/parse" {
+                    self.using.insert(CAP_CONTACTS_PARSE);
+                }
             }
             _ => {}
         }

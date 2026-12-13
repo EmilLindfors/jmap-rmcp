@@ -18,6 +18,8 @@ use crate::{
 
 /// The JMAP mail scope advertised by Stalwart and other JMAP servers.
 pub const MAIL_SCOPE: &str = "urn:ietf:params:oauth:scope:mail";
+pub const CALENDARS_SCOPE: &str = "urn:ietf:params:oauth:scope:calendars";
+pub const CONTACTS_SCOPE: &str = "urn:ietf:params:oauth:scope:contacts";
 
 /// RFC 8414 authorization server metadata (the fields this project reads).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -567,11 +569,18 @@ pub fn same_site(a: &str, b: &str) -> bool {
 
 /// The scopes to request: openid, email, the JMAP mail scope and offline_access when advertised.
 pub fn scopes(m: &Meta) -> Vec<String> {
-    ["openid", "email", MAIL_SCOPE, "offline_access"]
-        .into_iter()
-        .filter(|s| m.scopes_supported.iter().any(|x| x == s))
-        .map(str::to_owned)
-        .collect()
+    [
+        "openid",
+        "email",
+        MAIL_SCOPE,
+        CALENDARS_SCOPE,
+        CONTACTS_SCOPE,
+        "offline_access",
+    ]
+    .into_iter()
+    .filter(|s| m.scopes_supported.iter().any(|x| x == s))
+    .map(str::to_owned)
+    .collect()
 }
 
 /// PKCE S256 transform (RFC 7636 §4.2).

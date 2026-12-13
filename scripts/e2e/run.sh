@@ -27,4 +27,5 @@ cp "$here/mcp.py" .
 python3 "$here/tools_test.py"
 python3 "$here/mrtr_test.py"
 python3 "$here/oauth_test.py"
+python3 "$here/calendar_test.py"
 echo "e2e: done"

@@ -1,0 +1,519 @@
+//! Adding the calendar (.ics) and contact (.vcf) attachments of an email.
+//!
+//! The mail server parses the files itself (CalendarEvent/parse, ContactCard/parse). Imported
+//! events become private copies: participants and scheduling properties are dropped, so nothing
+//! is ever sent to the organizer. An event already in the calendar (same UID) is updated, which
+//! is how airlines and booking sites deliver schedule changes and cancellations.
+
+use std::collections::HashMap;
+
+use rmcp::model::{CallToolResult, Tool, ToolAnnotations};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use super::{
+    MailServer, Stop,
+    calendar::{CalContext, event_view},
+    contacts::card_view,
+    dialog::Dialog,
+    json, tool,
+};
+use crate::jmap::{self, Request, types::GetResponse};
+
+pub fn import_tool() -> Tool {
+    tool::<ImportInput>(
+        "import_from_email",
+        "Add the calendar (.ics, e.g. a flight, hotel or meeting invitation) and contact (.vcf) attachments of an email to the calendar and address book. Events already in the calendar (same UID) are updated, so a schedule change or cancellation from the same sender replaces the old version. Imported events are private copies: no reply or invitation is sent. When the email has no such attachment, read it with get_email and use create_event or create_contact instead.".into(),
+        ToolAnnotations::with_title("Import from email").destructive(false).idempotent(true).open_world(true),
+    )
+}
+
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ImportInput {
+    /// Email address of the connected account to use; defaults to the default account
+    #[serde(default)]
+    pub account: Option<String>,
+    /// Email id
+    pub email_id: String,
+    /// Only this attachment (id from get_email); default every calendar and contact attachment
+    #[serde(default)]
+    pub attachment_id: Option<String>,
+    /// Calendar name or id; default the default calendar
+    #[serde(default)]
+    pub calendar: Option<String>,
+    /// Address book name or id; default the default address book
+    #[serde(default)]
+    pub address_book: Option<String>,
+    /// Reminders for imported events, in minutes before the start (replaces those in the file)
+    #[serde(default)]
+    pub reminders_minutes: Option<Vec<u32>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    Calendar,
+    Contact,
+}
+
+#[derive(Debug, Clone)]
+struct Part {
+    blob_id: String,
+    name: String,
+    kind: Kind,
+}
+
+fn kind_of(content_type: &str, name: &str) -> Option<Kind> {
+    let t = content_type.to_ascii_lowercase();
+    let n = name.to_ascii_lowercase();
+    if matches!(
+        t.as_str(),
+        "text/calendar" | "application/ics" | "text/x-vcalendar" | "application/calendar"
+    ) || n.ends_with(".ics")
+        || n.ends_with(".vcs")
+    {
+        return Some(Kind::Calendar);
+    }
+    if matches!(
+        t.as_str(),
+        "text/vcard" | "text/x-vcard" | "text/directory" | "application/vcard"
+    ) || n.ends_with(".vcf")
+    {
+        return Some(Kind::Contact);
+    }
+    None
+}
+
+/// Calendar and contact parts of a body structure, in order, without duplicates.
+fn find_parts(structure: &Value, out: &mut Vec<Part>) {
+    if let Some(subs) = structure["subParts"].as_array() {
+        for s in subs {
+            find_parts(s, out);
+        }
+        return;
+    }
+    let (Some(blob), t) = (
+        structure["blobId"].as_str(),
+        structure["type"].as_str().unwrap_or_default(),
+    ) else {
+        return;
+    };
+    let name = structure["name"].as_str().unwrap_or_default();
+    if let Some(kind) = kind_of(t, name)
+        && !out.iter().any(|p| p.blob_id == blob)
+    {
+        out.push(Part {
+            blob_id: blob.to_string(),
+            name: name.to_string(),
+            kind,
+        });
+    }
+}
+
+/// Properties of a parsed event that make it a scheduling message rather than a private event,
+/// or that the server sets.
+const DROPPED: &[&str] = &[
+    "id",
+    "baseEventId",
+    "calendarIds",
+    "isDraft",
+    "isOrigin",
+    "method",
+    "participants",
+    "organizerCalendarAddress",
+    "replyTo",
+    "sentBy",
+    "requestStatus",
+    "iCalendar",
+    "created",
+    "updated",
+    "mayInviteSelf",
+    "mayInviteOthers",
+    "hideAttendees",
+    "utcStart",
+    "utcEnd",
+    "blobId",
+];
+
+/// Properties cleared on an update when the new version no longer has them.
+const RESET: &[&str] = &[
+    "description",
+    "locations",
+    "virtualLocations",
+    "recurrenceRules",
+    "excludedRecurrenceRules",
+    "recurrenceOverrides",
+    "links",
+    "status",
+    "showWithoutTime",
+    "timeZone",
+    "endTimeZone",
+];
+
+/// Makes a parsed event a private event: drops scheduling and server-set properties and nulls.
+pub fn private_event(mut ev: Value) -> (Value, Option<String>) {
+    let method = ev["method"].as_str().map(str::to_ascii_lowercase);
+    if let Some(m) = ev.as_object_mut() {
+        m.retain(|k, v| !v.is_null() && !DROPPED.contains(&k.as_str()));
+        if let Some(Value::Object(ov)) = m.get_mut("recurrenceOverrides") {
+            for o in ov.values_mut() {
+                if let Some(o) = o.as_object_mut() {
+                    o.retain(|k, _| !DROPPED.contains(&k.as_str()));
+                }
+            }
+        }
+    }
+    (ev, method)
+}
+
+/// The changes turning `old` into `new` (top-level properties).
+fn diff(old: &Value, new: &Value) -> Map<String, Value> {
+    let mut patch = Map::new();
+    if let Some(n) = new.as_object() {
+        for (k, v) in n {
+            if k == "uid" || k == "@type" {
+                continue;
+            }
+            if old.get(k) != Some(v) {
+                patch.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    for k in RESET {
+        if new.get(*k).is_none() && old.get(*k).is_some_and(|v| !v.is_null()) {
+            patch.insert((*k).to_string(), Value::Null);
+        }
+    }
+    patch
+}
+
+fn is_cancelled(ev: &Value, method: Option<&str>) -> bool {
+    method == Some("cancel") || ev["status"].as_str() == Some("cancelled")
+}
+
+impl MailServer {
+    pub(super) async fn import_from_email(
+        &self,
+        d: &mut Dialog<'_>,
+        input: ImportInput,
+    ) -> Result<CallToolResult, Stop> {
+        let m = self.mail(d, input.account.as_deref()).await?;
+        let mut r = Request::new();
+        let g = r.invoke(
+            "Email/get",
+            json!({"accountId": m.id, "ids": [input.email_id], "properties": ["id", "subject", "bodyStructure"],
+                   "bodyProperties": ["partId", "blobId", "size", "name", "type", "subParts"]}),
+        );
+        let email = m
+            .c()
+            .call(r)
+            .await?
+            .get::<GetResponse<Value>>(&g)?
+            .list
+            .into_iter()
+            .next()
+            .ok_or_else(|| Stop::msg(format!("email {} not found", input.email_id)))?;
+        let mut parts = Vec::new();
+        find_parts(&email["bodyStructure"], &mut parts);
+        if let Some(a) = input.attachment_id.as_deref().filter(|a| !a.is_empty()) {
+            parts.retain(|p| p.blob_id == a);
+            if parts.is_empty() {
+                return Err(Stop::msg(format!(
+                    "attachment {a} is not a calendar (.ics) or contact (.vcf) file of this email"
+                )));
+            }
+        }
+        if parts.is_empty() {
+            return Err(Stop::msg(
+                "this email has no calendar (.ics) or contact (.vcf) attachment: read it with get_email and use create_event or create_contact",
+            ));
+        }
+
+        let mut results = Vec::new();
+        let cal_parts: Vec<&Part> = parts.iter().filter(|p| p.kind == Kind::Calendar).collect();
+        if !cal_parts.is_empty() {
+            let cal = self.cal(d, Some(&m.acct.email)).await?;
+            if !cal.c().has_capability(jmap::CAP_CALENDARS_PARSE).await {
+                return Err(Stop::msg(
+                    "the mail server cannot read calendar files (JMAP calendar parsing is not offered)",
+                ));
+            }
+            let calendar = cal.calendar(input.calendar.as_deref()).await?;
+            let names: HashMap<String, String> = cal
+                .calendars()
+                .await?
+                .into_iter()
+                .map(|c| (c.id, c.name))
+                .collect();
+            let blobs = copy_blobs(&cal.acct.client, &m.id, &cal.id, &cal_parts).await?;
+            let mut r = Request::new();
+            let p = r.invoke(
+                "CalendarEvent/parse",
+                json!({"accountId": cal.id, "blobIds": blobs}),
+            );
+            let parsed = cal.c().call(r).await?.get::<Value>(&p)?;
+            for (part, blob) in cal_parts.iter().zip(&blobs) {
+                let events = parsed["parsed"][blob]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                if events.is_empty() {
+                    results.push(json!({"file": part.name, "action": "skipped", "reason": "no event could be read from this file"}));
+                    continue;
+                }
+                for ev in events {
+                    let out = import_event(
+                        &cal,
+                        &calendar.id,
+                        ev,
+                        input.reminders_minutes.as_deref(),
+                        &names,
+                    )
+                    .await?;
+                    results.push(out);
+                }
+            }
+        }
+
+        let card_parts: Vec<&Part> = parts.iter().filter(|p| p.kind == Kind::Contact).collect();
+        if !card_parts.is_empty() {
+            let con = self.contacts(d, Some(&m.acct.email)).await?;
+            if !con.c().has_capability(jmap::CAP_CONTACTS_PARSE).await {
+                return Err(Stop::msg(
+                    "the mail server cannot read contact files (JMAP contact parsing is not offered)",
+                ));
+            }
+            let book = con.book(input.address_book.as_deref()).await?;
+            let names: HashMap<String, String> = con
+                .books()
+                .await?
+                .into_iter()
+                .map(|b| (b.id, b.name))
+                .collect();
+            let blobs = copy_blobs(&con.acct.client, &m.id, &con.id, &card_parts).await?;
+            let mut r = Request::new();
+            let p = r.invoke(
+                "ContactCard/parse",
+                json!({"accountId": con.id, "blobIds": blobs}),
+            );
+            let parsed = con.c().call(r).await?.get::<Value>(&p)?;
+            for (part, blob) in card_parts.iter().zip(&blobs) {
+                let cards = parsed["parsed"][blob]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                if cards.is_empty() {
+                    results.push(json!({"file": part.name, "action": "skipped", "reason": "no contact could be read from this file"}));
+                    continue;
+                }
+                for mut card in cards {
+                    if let Some(o) = card.as_object_mut() {
+                        o.retain(|k, v| {
+                            !v.is_null()
+                                && !matches!(
+                                    k.as_str(),
+                                    "id" | "addressBookIds" | "vCard" | "blobId"
+                                )
+                        });
+                    }
+                    let emails: Vec<String> = card["emails"]
+                        .as_object()
+                        .into_iter()
+                        .flat_map(|e| e.values())
+                        .filter_map(|e| e["address"].as_str().map(str::to_owned))
+                        .collect();
+                    if let Some(existing) = con.with_emails(&emails).await?.into_iter().next() {
+                        results.push(json!({"kind": "contact", "action": "exists",
+                            "reason": "a contact with this email address exists; use update_contact to add details",
+                            "contact": card_view(&existing, &names, false)}));
+                        continue;
+                    }
+                    card["addressBookIds"] = json!({book.id.clone(): true});
+                    if card.get("@type").is_none() {
+                        card["@type"] = "Card".into();
+                    }
+                    let id = con.create(card).await?;
+                    results.push(json!({"kind": "contact", "action": "created", "contact": card_view(&con.card(&id).await?, &names, false)}));
+                }
+            }
+        }
+        json(&json!({"account": m.acct.email, "email": email["subject"], "results": results}))
+    }
+}
+
+/// Makes blobs of the mail account readable in another account (Blob/copy), when they differ.
+async fn copy_blobs(
+    c: &jmap::Client,
+    from: &str,
+    to: &str,
+    parts: &[&Part],
+) -> anyhow::Result<Vec<String>> {
+    let ids: Vec<String> = parts.iter().map(|p| p.blob_id.clone()).collect();
+    if from == to {
+        return Ok(ids);
+    }
+    let mut r = Request::new();
+    let cp = r.invoke(
+        "Blob/copy",
+        json!({"fromAccountId": from, "accountId": to, "blobIds": ids}),
+    );
+    let resp = c.call(r).await?.get::<Value>(&cp)?;
+    ids.iter()
+        .map(|id| {
+            resp["copied"][id]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "could not copy the attachment to the calendar or contacts account"
+                    )
+                })
+        })
+        .collect()
+}
+
+async fn import_event(
+    cal: &CalContext,
+    calendar_id: &str,
+    parsed: Value,
+    reminders: Option<&[u32]>,
+    names: &HashMap<String, String>,
+) -> Result<Value, Stop> {
+    let (mut ev, method) = private_event(parsed);
+    if let Some(m) = reminders {
+        ev["alerts"] = super::calendar::alerts_value(m);
+        ev["useDefaultAlerts"] = false.into();
+    }
+    let cancelled = is_cancelled(&ev, method.as_deref());
+    let uid = ev["uid"].as_str().map(str::to_owned);
+    let existing = match &uid {
+        Some(u) => {
+            let (ids, _) = cal.query(json!({"uid": u}), 5).await?;
+            cal.events(&ids)
+                .await?
+                .into_iter()
+                .find(|e| e["uid"].as_str() == Some(u.as_str()))
+        }
+        None => None,
+    };
+    let Some(old) = existing else {
+        if cancelled {
+            return Ok(
+                json!({"kind": "event", "action": "skipped", "reason": "this is a cancellation of an event that is not in the calendar",
+                "title": ev["title"]}),
+            );
+        }
+        if method.as_deref() == Some("reply") {
+            return Ok(
+                json!({"kind": "event", "action": "skipped", "reason": "this is a reply to an invitation, not an event", "title": ev["title"]}),
+            );
+        }
+        ev["calendarIds"] = json!({calendar_id: true});
+        if ev.get("@type").is_none() {
+            ev["@type"] = "Event".into();
+        }
+        let id = cal.create(ev).await?;
+        return Ok(
+            json!({"kind": "event", "action": "created", "event": event_view(&cal.event(&id).await?, names, false)}),
+        );
+    };
+    let id = old["id"].as_str().unwrap_or_default().to_string();
+    let (old_seq, new_seq) = (
+        old["sequence"].as_u64().unwrap_or(0),
+        ev["sequence"].as_u64().unwrap_or(0),
+    );
+    if new_seq < old_seq {
+        return Ok(
+            json!({"kind": "event", "action": "unchanged", "reason": "the calendar has a newer version of this event",
+            "event": event_view(&old, names, false)}),
+        );
+    }
+    if cancelled {
+        if old["status"].as_str() == Some("cancelled") {
+            return Ok(
+                json!({"kind": "event", "action": "unchanged", "reason": "already cancelled", "event": event_view(&old, names, false)}),
+            );
+        }
+        let mut patch = Map::new();
+        patch.insert("status".into(), "cancelled".into());
+        if new_seq > old_seq {
+            patch.insert("sequence".into(), new_seq.into());
+        }
+        cal.update(&id, patch).await?;
+        return Ok(json!({"kind": "event", "action": "cancelled",
+            "note": "the event is kept, marked cancelled; delete it with delete_event if the user wants",
+            "event": event_view(&cal.event(&id).await?, names, false)}));
+    }
+    let mut patch = diff(&old, &ev);
+    // Keep the user's own reminders unless the new version or the call brings some.
+    if reminders.is_none() && ev.get("alerts").is_none() {
+        patch.remove("alerts");
+        patch.remove("useDefaultAlerts");
+    }
+    if patch.is_empty() {
+        return Ok(
+            json!({"kind": "event", "action": "unchanged", "event": event_view(&old, names, false)}),
+        );
+    }
+    let changed: Vec<String> = patch.keys().cloned().collect();
+    cal.update(&id, patch).await?;
+    Ok(
+        json!({"kind": "event", "action": "updated", "changed": changed, "event": event_view(&cal.event(&id).await?, names, false)}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kinds() {
+        assert_eq!(kind_of("text/calendar", ""), Some(Kind::Calendar));
+        assert_eq!(
+            kind_of("application/octet-stream", "Booking.ICS"),
+            Some(Kind::Calendar)
+        );
+        assert_eq!(kind_of("text/vcard", ""), Some(Kind::Contact));
+        assert_eq!(kind_of("text/plain", "notes.txt"), None);
+    }
+
+    #[test]
+    fn parts_in_structure() {
+        let s = json!({"type": "multipart/mixed", "subParts": [
+            {"type": "multipart/alternative", "subParts": [
+                {"type": "text/plain", "blobId": "b1"},
+                {"type": "text/calendar", "blobId": "b2"}]},
+            {"type": "application/ics", "name": "invite.ics", "blobId": "b2"},
+            {"type": "text/x-vcard", "name": "carol.vcf", "blobId": "b3"}]});
+        let mut out = Vec::new();
+        find_parts(&s, &mut out);
+        assert_eq!(
+            out.iter()
+                .map(|p| (p.blob_id.as_str(), p.kind))
+                .collect::<Vec<_>>(),
+            vec![("b2", Kind::Calendar), ("b3", Kind::Contact)]
+        );
+    }
+
+    #[test]
+    fn private_copies() {
+        let parsed = json!({"@type": "Event", "uid": "u1", "title": "Flight", "method": "request", "id": null,
+            "participants": {"p": {}}, "organizerCalendarAddress": "mailto:x@y", "start": "2026-12-22T10:15:00", "isDraft": null});
+        let (ev, method) = private_event(parsed);
+        assert_eq!(method.as_deref(), Some("request"));
+        assert!(
+            ev.get("participants").is_none()
+                && ev.get("id").is_none()
+                && ev.get("method").is_none()
+        );
+        assert_eq!(ev["uid"], "u1");
+        let old = json!({"id": "e", "uid": "u1", "title": "Flight", "start": "2026-12-22T09:00:00", "description": "old", "alerts": {"a": {}}});
+        let p = diff(&old, &ev);
+        assert_eq!(p.get("start"), Some(&json!("2026-12-22T10:15:00")));
+        assert_eq!(p.get("description"), Some(&Value::Null));
+        assert!(!p.contains_key("title") && !p.contains_key("uid") && !p.contains_key("alerts"));
+        assert!(is_cancelled(&json!({"status": "cancelled"}), None));
+        assert!(is_cancelled(&json!({}), Some("cancel")));
+    }
+}
