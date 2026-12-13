@@ -83,6 +83,12 @@ assert not r.get("isError"), r
 r = m.call("list_address_books")
 print("address books:", text(r)[:200])
 assert not r.get("isError"), r
+# and the files scope
+r = m.call("create_drive_folder", {"path": "OAuth/Check"})
+print("drive:", text(r)[:200])
+assert not r.get("isError"), r
+r = m.call("list_files", {"path": "OAuth"})
+assert not r.get("isError") and "Check" in text(r), r
 
 # refresh rotation and reuse detection (before the code replay, which revokes the family)
 ref = urllib.parse.urlencode({"grant_type": "refresh_token", "refresh_token": t["refresh_token"], "client_id": client_id})

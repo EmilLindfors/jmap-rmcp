@@ -20,6 +20,7 @@ use crate::{
 pub const MAIL_SCOPE: &str = "urn:ietf:params:oauth:scope:mail";
 pub const CALENDARS_SCOPE: &str = "urn:ietf:params:oauth:scope:calendars";
 pub const CONTACTS_SCOPE: &str = "urn:ietf:params:oauth:scope:contacts";
+pub const FILES_SCOPE: &str = "urn:ietf:params:oauth:scope:files";
 
 /// RFC 8414 authorization server metadata (the fields this project reads).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -575,6 +576,7 @@ pub fn scopes(m: &Meta) -> Vec<String> {
         MAIL_SCOPE,
         CALENDARS_SCOPE,
         CONTACTS_SCOPE,
+        FILES_SCOPE,
         "offline_access",
     ]
     .into_iter()

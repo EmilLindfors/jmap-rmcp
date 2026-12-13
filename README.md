@@ -40,17 +40,22 @@ Both modes serve MCP at `https://<your host>/mcp`.
 | `list_identities` | Sender identities (needs JMAP submission) |
 | `vacation_response` | Read or change the automatic reply (confirmed) |
 | `sieve_scripts` | List, read, validate, save, activate and delete Sieve filters (changes are confirmed) |
+| `suggest_filters` | Rules learned from filing: when three or more emails from the same sender or mailing list were moved to the same folder with `move_emails` within 30 days, proposes a Sieve rule that files them on delivery. Installing one adds it to the active script after confirmation; a declined rule is not suggested again |
 
 Calendar (when the server supports JMAP Calendars):
 
 | Tool | What it does |
 |---|---|
-| `list_calendars` | Calendars with their time zones; which one is the default |
+| `list_calendars` | Calendars with their time zones; which one is the default; who each is shared with; and calendars others share with the user, with their owner |
 | `search_events` | Events in a time range (default: the next 30 days) and/or by text, sorted by start |
 | `get_event` | One event in full: participants, links, recurrence, reminders |
-| `create_event` | New event: local times plus an IANA time zone, a separate end time zone for flights, all-day dates, locations, reminders, simple recurrence. Likely duplicates are refused |
-| `update_event` | Move, retitle or change an event; only the fields given change |
-| `delete_event` | Delete events, after confirmation |
+| `create_event` | New event: local times plus an IANA time zone, a separate end time zone for flights, all-day dates, locations, reminders, simple recurrence. Likely duplicates are refused. With `invite`, invitations are sent (confirmed) |
+| `update_event` | Move, retitle or change an event; only the fields given change. `invite` adds people. Changes to an event the user organizes are sent to its participants (confirmed) |
+| `delete_event` | Delete events, after confirmation; participants of an event the user organizes are told it is cancelled |
+| `respond_to_invitation` | Accept, tentatively accept or decline an invitation; the reply goes to the organizer (confirmed) |
+| `find_free_time` | When the user and other people are all free, from free/busy information (never event details), within given hours of each day |
+| `share_calendar` | Share a calendar with someone, as free/busy, read or write, or stop sharing (confirmed) |
+| `calendar_notifications` | Events others added, changed or removed in shared calendars, invitations, and calendars or address books shared with the user; dismiss when dealt with |
 
 Contacts (when the server supports JMAP Contacts):
 
@@ -62,6 +67,18 @@ Contacts (when the server supports JMAP Contacts):
 | `create_contact` | New contact with emails, phones, birthday, organization, address, note. A contact with the same email address is not created twice |
 | `update_contact` | Change a contact; add or remove emails and phones, set or clear the birthday. `add_birthday_event` also puts a yearly all-day birthday in the calendar (once) |
 | `delete_contact` | Delete contacts, after confirmation |
+| `share_address_book` | Share an address book with someone, read or write, or stop sharing (confirmed) |
+
+File storage (when the server offers JMAP FileNode, as Stalwart does; the same files are reachable over WebDAV):
+
+| Tool | What it does |
+|---|---|
+| `list_files` | A folder by path (`Documents/Receipts`), with types, sizes and dates |
+| `search_files` | By name (substring or `*` pattern) and/or text in names and contents, within a folder or of one media type |
+| `get_file` | Text inline, images as images, other files as a short-lived signed link |
+| `save_attachment_to_drive` | Copies an email attachment into a folder on the server (the bytes never pass through the assistant), creating the folder if needed. A file of the same name is never overwritten: one of the same size counts as already saved, otherwise the call fails unless `on_conflict` is `rename` |
+| `create_drive_folder`, `move_file` | Organize files and folders |
+| `delete_file` | Delete a file, or a folder (non-empty only with `recursive`), after confirmation |
 
 From an email:
 
@@ -75,6 +92,22 @@ For agents run on a schedule:
 |---|---|
 | `whats_new` | What arrived since the last check of a named checkpoint: new emails (leaving out Sent, Drafts, Trash and Junk), and optionally calendar events and contacts added, changed or removed. With `mailbox`, only emails that arrive in or are moved into that folder. Emails with calendar or contact attachments are marked `importable` |
 | `mark_handled` | Moves the checkpoint past a `whats_new` result. Until then the same items are reported again, so a run that stops half-way loses nothing |
+
+### A household calendar
+
+- **Shared calendars and address books.** A calendar someone shares with the user is listed with its
+  owner, and its id (and the ids of its events) look like `account/id`. The user can search, add and
+  change events there like in their own calendars; contacts in shared address books work the same way.
+- **Who people are.** Sharing and free/busy need the other person's account on the same mail server.
+  Stalwart refuses directory queries by default, so a person can be found once they have shared
+  something with the user (the usual case in a household: each shares their calendar with the other
+  once), or when an administrator enables directory queries.
+- **Invitations.** Events stay private unless `invite` lists people. Invitations, changes sent to
+  participants, cancellations and replies to invitations are outgoing messages: like `send_email`
+  they need `--enable-send` and the user's confirmation. People on the same Stalwart server get the
+  invitation straight into their calendar; others get an email.
+- Events added with `import_from_email` are private copies, so there is nothing to answer there:
+  answer the original invitation, which Stalwart files in the calendar when it arrives.
 
 When a booking email has no attachment, the assistant reads it with `get_email` and calls
 `create_event` itself; the server instructions tell it how to give flight times in the departure
@@ -106,10 +139,47 @@ Tips:
 - A Sieve filter (`sieve_scripts`) can sort bookings into a folder such as "To calendar"; a
   checkpoint with `mailbox: "To calendar"` then sees only those, including emails moved there by hand.
 - The first check reports mail from the last 24 hours (or since `first_check_since`).
+- When mail is often filed by hand, `whats_new` lists `filter_suggestions`: the agent can offer the
+  user a Sieve rule (`suggest_filters`) so the server files such mail itself.
 - Delivery is at least once: an email can come back if a run stops before `mark_handled`. The
   import and create tools refuse duplicates, so handling it twice is harmless.
 - Checkpoints are stored in the database in the data directory (in static and stdio modes too, when
   the data directory is writable; otherwise in memory until the server restarts).
+
+### Being told when there is something new
+
+Instead of running on a schedule, an agent can be woken when a checkpoint has news. The resource
+`jmap-mcp://changes/{checkpoint}` says whether `whats_new` has anything for that checkpoint, and
+clients can subscribe to it: with `resources/subscribe`, or with `subscriptions/listen` from
+protocol 2026-07-28 on. The server then sends `notifications/resources/updated` for the resource,
+and the agent calls `whats_new` with that checkpoint, which stays the one place that says what changed.
+
+- While a subscription is open, the server watches the mail account over JMAP push (the session's
+  event source) for changes to emails, mailboxes, calendar events and contacts.
+- After a change it checks what `whats_new` would report, without moving the checkpoint, and
+  notifies only when that holds something it has not announced yet. Flag changes, the assistant's
+  own edits and mail in Sent, Drafts, Trash or Junk wake no one. When mail is already waiting at
+  subscription, the first notification comes at once.
+- A burst of mail gives one notification, or a few: notifications of one subscription are at least
+  10 seconds apart, and the first comes about 2 seconds after the change.
+- A dropped event source is opened again, and each reconnection counts as a possible change, so
+  mail that arrived in between is not missed. A server without an event source is checked every minute.
+- Add `?account=<email>` when several accounts are connected, and `?include=mail,calendar,contacts`
+  for a checkpoint that `whats_new` has not used yet (afterwards it follows what `whats_new` last
+  included). Subscribe after the first `whats_new` of a new checkpoint, or the last day's mail
+  counts as new.
+- Over Streamable HTTP, `resources/subscribe` notifications arrive on the session's GET stream.
+  The server keeps the ones sent while that stream is closed and delivers them when it opens again,
+  for as long as the session lasts. A subscription ends with its session: subscribe again after
+  reconnecting. With `subscriptions/listen`, notifications arrive on that request's stream for as
+  long as it is open.
+
+### Filter suggestions and Stalwart's out-of-office reply
+
+Stalwart runs one Sieve script at a time, and keeps the out-of-office reply in a script of its own
+(`managed`) that is active while the reply is on. Installing a suggested rule never edits that
+script: it adds the rule to the user's active script, or to a script named `jmap-rmcp filters`,
+and activates it, which turns the reply off. The confirmation says so when the reply is on.
 
 ## Quick start: static credentials with Stalwart
 
@@ -155,9 +225,9 @@ What happens when an assistant connects:
 Stalwart supports all of this out of the box: discovery, OAuth with PKCE and dynamic client
 registration. This was tested against Stalwart 1.2.
 
-The bridge asks for the mail, calendars and contacts scopes (those the authorization server
-advertises). Users who connected before calendar and contact support was added must sign in again
-for the calendar and contact tools to work.
+The bridge asks for the mail, calendars, contacts and files scopes (those the authorization server
+advertises). Users who connected before calendar, contact or file support was added must sign in
+again for those tools to work.
 
 Requirements:
 

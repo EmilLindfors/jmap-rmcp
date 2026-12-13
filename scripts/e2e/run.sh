@@ -6,7 +6,16 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 work=$(mktemp -d)
-trap 'kill $(jobs -p) 2>/dev/null || true; docker rm -f jmap-rmcp-test jmap-rmcp-pg >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+cleanup() {
+  status=$?
+  if [ $status -ne 0 ]; then
+    for f in "$work"/*.log; do [ -f "$f" ] && { echo "--- $f"; tail -20 "$f"; }; done
+  fi
+  kill $(jobs -p) 2>/dev/null || true
+  docker rm -f jmap-rmcp-test jmap-rmcp-pg >/dev/null 2>&1 || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
 pg_image=${PG_IMAGE:-mirror.gcr.io/library/postgres:17-alpine}
 docker rm -f jmap-rmcp-pg >/dev/null 2>&1 || true
 docker run -d --name jmap-rmcp-pg -e POSTGRES_USER=mcp -e POSTGRES_PASSWORD=mcppw -e POSTGRES_DB=mcp \
@@ -40,10 +49,14 @@ grep -q "master key is not the one" "$work/wrongkey.log"
 unset JMAP_MCP_DATABASE_URL
 
 cd "$work"
-cp "$here/mcp.py" .
+cp "$here/mcp.py" "$here/jm.py" .
 python3 "$here/tools_test.py"
 python3 "$here/mrtr_test.py"
 python3 "$here/oauth_test.py"
 python3 "$here/calendar_test.py"
 python3 "$here/changes_test.py"
+python3 "$here/filters_test.py"
+python3 "$here/drive_test.py"
+python3 "$here/sharing_test.py"
+python3 "$here/push_test.py"  # last: it restarts Stalwart
 echo "e2e: done"

@@ -83,6 +83,34 @@ impl MailContext {
         Ok(out)
     }
 
+    /// An attachment of an email, by the id get_email lists.
+    pub async fn attachment(
+        &self,
+        email_id: &str,
+        attachment_id: &str,
+    ) -> Result<Attachment, Stop> {
+        let mut r = Request::new();
+        let gid = r.invoke(
+            "Email/get",
+            json!({"accountId": self.id, "ids": [email_id], "properties": ["id", "attachments"],
+                   "bodyProperties": ["blobId", "name", "type", "size"]}),
+        );
+        let resp = self.c().call(r).await?;
+        let g: GetResponse<Email> = resp.get(&gid)?;
+        let e = g
+            .list
+            .first()
+            .ok_or_else(|| Stop::msg(format!("email {email_id} not found")))?;
+        mailview::attachments(e)
+            .into_iter()
+            .find(|a| a.id == attachment_id)
+            .ok_or_else(|| {
+                Stop::msg(format!(
+                    "attachment {attachment_id} not found in email {email_id}"
+                ))
+            })
+    }
+
     pub async fn fetch_summaries(&self, ids: &[String]) -> anyhow::Result<Vec<Email>> {
         let mut r = Request::new();
         let gid = r.invoke(
@@ -518,27 +546,21 @@ impl MailServer {
         input: GetAttachmentInput,
     ) -> Result<CallToolResult, Stop> {
         let m = self.mail(d, input.account.as_deref()).await?;
-        let mut r = Request::new();
-        let gid = r.invoke(
-            "Email/get",
-            json!({"accountId": m.id, "ids": [input.email_id], "properties": ["id", "attachments"],
-                   "bodyProperties": ["blobId", "name", "type", "size"]}),
-        );
-        let resp = m.c().call(r).await?;
-        let g: GetResponse<Email> = resp.get(&gid)?;
-        let e = g
-            .list
-            .first()
-            .ok_or_else(|| Stop::msg(format!("email {} not found", input.email_id)))?;
-        let att: Attachment = mailview::attachments(e)
-            .into_iter()
-            .find(|a| a.id == input.attachment_id)
-            .ok_or_else(|| {
-                Stop::msg(format!(
-                    "attachment {} not found in email {}",
-                    input.attachment_id, input.email_id
-                ))
-            })?;
+        let att = m.attachment(&input.email_id, &input.attachment_id).await?;
+        self.blob_result(d, &m.acct, &m.id, &att, input.max_length)
+            .await
+    }
+
+    /// A blob as a tool result: text inline (cut to max_length), images as images, other or
+    /// large files as a short-lived link.
+    pub(super) async fn blob_result(
+        &self,
+        d: &Dialog<'_>,
+        acct: &super::Account,
+        account_id: &str,
+        att: &Attachment,
+        max_length: Option<usize>,
+    ) -> Result<CallToolResult, Stop> {
         let mt = media_type(&att.content_type);
         let image = mt.starts_with("image/");
         let inline = (is_text(&att.content_type) && att.size <= INLINE_TEXT_MAX)
@@ -547,23 +569,23 @@ impl MailServer {
             let link = self
                 .inner
                 .backend
-                .attachment_link(&d.user, &m.acct, &m.id, &att)
+                .attachment_link(&d.user, acct, account_id, att)
                 .await?;
             return json(
                 &json!({"name": att.name, "type": att.content_type, "size": att.size, "location": link}),
             );
         }
         let limit = INLINE_TEXT_MAX.max(INLINE_IMAGE_MAX) as usize;
-        let data = m
-            .c()
-            .download_bytes(&m.id, &att.id, &att.name, &att.content_type, limit)
+        let data = acct
+            .client
+            .download_bytes(account_id, &att.id, &att.name, &att.content_type, limit)
             .await?;
         if image {
             let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
             return Ok(CallToolResult::success(vec![ContentBlock::image(b64, mt)]));
         }
         let text = String::from_utf8_lossy(&data);
-        let (content, truncated) = mailview::truncate(&text, body_limit(input.max_length));
+        let (content, truncated) = mailview::truncate(&text, body_limit(max_length));
         json(
             &json!({"name": att.name, "type": att.content_type, "size": att.size, "content": content, "truncated": truncated}),
         )

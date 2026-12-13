@@ -9,6 +9,7 @@ pub mod types;
 use std::{
     collections::{BTreeSet, HashMap},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use anyhow::{Context, anyhow};
@@ -28,6 +29,10 @@ pub const CAP_CALENDARS: &str = "urn:ietf:params:jmap:calendars";
 pub const CAP_CALENDARS_PARSE: &str = "urn:ietf:params:jmap:calendars:parse";
 pub const CAP_CONTACTS: &str = "urn:ietf:params:jmap:contacts";
 pub const CAP_CONTACTS_PARSE: &str = "urn:ietf:params:jmap:contacts:parse";
+pub const CAP_FILENODE: &str = "urn:ietf:params:jmap:filenode";
+pub const CAP_BLOB: &str = "urn:ietf:params:jmap:blob";
+pub const CAP_PRINCIPALS: &str = "urn:ietf:params:jmap:principals";
+pub const CAP_AVAILABILITY: &str = "urn:ietf:params:jmap:principals:availability";
 
 const MAX_RESPONSE_BYTES: usize = 32 << 20;
 
@@ -74,6 +79,8 @@ pub struct Session {
     #[serde(default)]
     pub upload_url: String,
     #[serde(default)]
+    pub event_source_url: String,
+    #[serde(default)]
     pub state: String,
 }
 
@@ -87,6 +94,8 @@ pub struct SessionAccount {
     pub is_personal: bool,
     #[serde(default)]
     pub is_read_only: bool,
+    #[serde(default)]
+    pub account_capabilities: HashMap<String, Value>,
 }
 
 /// Talks to one JMAP server with one set of credentials.
@@ -151,6 +160,19 @@ impl Client {
         let s = Arc::new(s);
         *self.session.lock().unwrap() = Some(s.clone());
         Ok(s)
+    }
+
+    /// The session, checked first against the server's current session state (with a Core/echo
+    /// call, whose response carries it): accounts others shared with the user since the session
+    /// was read appear in it.
+    pub async fn fresh_session(&self) -> anyhow::Result<Arc<Session>> {
+        if self.session.lock().unwrap().is_some() {
+            let mut r = Request::new();
+            r.invoke("Core/echo", json!({}));
+            // A changed session state drops the cached session.
+            self.call(r).await?;
+        }
+        self.session().await
     }
 
     /// Drops the cached session so the next call refetches it.
@@ -284,6 +306,39 @@ impl Client {
         Ok(resp)
     }
 
+    /// Opens the server's push stream (RFC 8620 §7.3) for the given data types. The response
+    /// is a long-lived text/event-stream; its reader must time out on missing pings itself.
+    /// Returns None when the server offers no event source.
+    pub async fn event_source(
+        &self,
+        types: &[&str],
+        ping_secs: u64,
+    ) -> anyhow::Result<Option<reqwest::Response>> {
+        let s = self.session().await?;
+        if s.event_source_url.is_empty() {
+            return Ok(None);
+        }
+        let u = s
+            .event_source_url
+            .replace("{types}", &query_escape(&types.join(",")))
+            .replace("{closeafter}", "no")
+            .replace("{ping}", &ping_secs.to_string());
+        let req = self
+            .http
+            .get(u)
+            .header(header::ACCEPT, "text/event-stream")
+            // The client's overall timeout would end the stream.
+            .timeout(Duration::from_secs(365 * 24 * 3600));
+        let resp = self.send(req).await.context("jmap event source")?;
+        if resp.status() != StatusCode::OK {
+            if resp.status() == StatusCode::UNAUTHORIZED {
+                self.invalidate();
+            }
+            return Err(http_error(resp).await.into());
+        }
+        Ok(Some(resp))
+    }
+
     /// Downloads a blob into memory, reading at most `limit` bytes (plus one, to detect overflow).
     pub async fn download_bytes(
         &self,
@@ -341,11 +396,27 @@ impl Request {
             "SieveScript" => {
                 self.using.insert(CAP_SIEVE);
             }
+            "Principal" | "ShareNotification" => {
+                self.using.insert(CAP_PRINCIPALS);
+                if method == "Principal/getAvailability" {
+                    self.using.insert(CAP_AVAILABILITY);
+                }
+            }
+            "ParticipantIdentity" | "CalendarEventNotification" => {
+                self.using.insert(CAP_CALENDARS);
+            }
             "Calendar" | "CalendarEvent" => {
                 self.using.insert(CAP_CALENDARS);
                 if method == "CalendarEvent/parse" {
                     self.using.insert(CAP_CALENDARS_PARSE);
                 }
+            }
+            "FileNode" => {
+                self.using.insert(CAP_FILENODE);
+            }
+            // Blob/copy is core (RFC 8620); the others are RFC 9404.
+            "Blob" if method != "Blob/copy" => {
+                self.using.insert(CAP_BLOB);
             }
             "AddressBook" | "ContactCard" => {
                 self.using.insert(CAP_CONTACTS);

@@ -460,7 +460,7 @@ pub fn router(app: Arc<App>, server: MailServer, stateless: bool, ct: Cancellati
         .with_legacy_session_mode(!stateless)
         .with_cancellation_token(ct);
     let mcp = StreamableHttpService::new(
-        move || Ok(server.clone()),
+        move || Ok(server.for_session()),
         LocalSessionManager::default().into(),
         config,
     );

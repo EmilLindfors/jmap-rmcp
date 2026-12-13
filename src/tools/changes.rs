@@ -7,7 +7,7 @@
 //! items come back, so an agent that stops half-way loses nothing (at-least-once delivery).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    MailServer, Stop, UNTRUSTED, UNTRUSTED_CAL,
+    Account, MailServer, Stop, UNTRUSTED, UNTRUSTED_CAL,
     accounts::MailContext,
     calendar::{CalContext, event_view},
     contacts::{ContactsContext, card_view},
@@ -121,6 +121,8 @@ pub struct MarkHandledInput {
 pub struct Checkpoints {
     db: Option<Arc<Store>>,
     mem: Mutex<HashMap<(String, String, String), String>>,
+    /// Serializes read-modify-write of other per-account state kept beside the checkpoints.
+    pub(super) state_lock: tokio::sync::Mutex<()>,
 }
 
 impl Checkpoints {
@@ -128,6 +130,7 @@ impl Checkpoints {
         Self {
             db,
             mem: Mutex::new(HashMap::new()),
+            state_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -141,7 +144,21 @@ impl Checkpoints {
         account: &str,
         name: &str,
     ) -> anyhow::Result<Option<Checkpoint>> {
-        let data = match &self.db {
+        Ok(match self.load_raw(user, account, name).await? {
+            Some(d) => Some(serde_json::from_str(&d)?),
+            None => None,
+        })
+    }
+
+    /// Saved JSON under a name. Checkpoint names cannot start with '#': those names hold other
+    /// per-account state, such as the moves filter suggestions learn from.
+    pub(super) async fn load_raw(
+        &self,
+        user: &str,
+        account: &str,
+        name: &str,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(match &self.db {
             Some(db) => db.checkpoint(user, account, name).await?,
             None => self
                 .mem
@@ -149,10 +166,6 @@ impl Checkpoints {
                 .unwrap()
                 .get(&key(user, account, name))
                 .cloned(),
-        };
-        Ok(match data {
-            Some(d) => Some(serde_json::from_str(&d)?),
-            None => None,
         })
     }
 
@@ -163,7 +176,17 @@ impl Checkpoints {
         name: &str,
         cp: &Checkpoint,
     ) -> anyhow::Result<()> {
-        let data = serde_json::to_string(cp)?;
+        self.save_raw(user, account, name, serde_json::to_string(cp)?)
+            .await
+    }
+
+    pub(super) async fn save_raw(
+        &self,
+        user: &str,
+        account: &str,
+        name: &str,
+        data: String,
+    ) -> anyhow::Result<()> {
         match &self.db {
             Some(db) => db.save_checkpoint(user, account, name, &data).await,
             None => {
@@ -187,10 +210,44 @@ fn key(user: &str, account: &str, name: &str) -> (String, String, String) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Kind {
+pub(super) enum Kind {
     Mail,
     Calendar,
     Contacts,
+}
+
+/// The kinds named by an include list; mail when it is empty.
+pub(super) fn parse_kinds<S: AsRef<str>>(include: &[S]) -> Result<Vec<Kind>, Stop> {
+    let mut kinds = Vec::new();
+    for k in include {
+        let k = Kind::parse(k.as_ref())?;
+        if !kinds.contains(&k) {
+            kinds.push(k);
+        }
+    }
+    if kinds.is_empty() {
+        kinds.push(Kind::Mail);
+    }
+    Ok(kinds)
+}
+
+/// One whats_new check.
+struct Check<'a> {
+    name: &'a str,
+    /// None: what the checkpoint was last used with.
+    kinds: Option<Vec<Kind>>,
+    mailbox: Option<&'a str>,
+    first_check_since: Option<&'a str>,
+    limit: usize,
+    /// Report without saving anything.
+    peek: bool,
+}
+
+/// The result of a check, and the items it reports ("Kind:id"), for telling whether there is
+/// anything not reported before.
+pub(super) struct News {
+    pub result: Value,
+    pub items: BTreeSet<String>,
 }
 
 impl Kind {
@@ -236,6 +293,9 @@ struct Checkpoint {
     contacts: Track,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending: Option<Pending>,
+    /// What the last whats_new call included.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    kinds: Vec<Kind>,
 }
 
 /// Where one kind of object left off.
@@ -272,6 +332,21 @@ struct PendingKind {
 }
 
 impl Checkpoint {
+    /// What the checkpoint follows; older checkpoints did not record it.
+    fn kinds(&self) -> Vec<Kind> {
+        if !self.kinds.is_empty() {
+            return self.kinds.clone();
+        }
+        let mut k = vec![Kind::Mail];
+        if self.calendar.state.is_some() {
+            k.push(Kind::Calendar);
+        }
+        if self.contacts.state.is_some() {
+            k.push(Kind::Contacts);
+        }
+        k
+    }
+
     fn track(&mut self, k: Kind) -> &mut Track {
         match k {
             Kind::Mail => &mut self.mail,
@@ -305,7 +380,7 @@ impl Checkpoint {
     }
 }
 
-fn checkpoint_name(n: Option<&str>) -> Result<String, Stop> {
+pub(super) fn checkpoint_name(n: Option<&str>) -> Result<String, Stop> {
     let n = n
         .map(str::trim)
         .filter(|n| !n.is_empty())
@@ -520,27 +595,72 @@ impl MailServer {
         input: WhatsNewInput,
     ) -> Result<CallToolResult, Stop> {
         let name = checkpoint_name(input.checkpoint.as_deref())?;
-        let mut kinds = Vec::new();
-        for k in input.include.as_deref().unwrap_or_default() {
-            let k = Kind::parse(k)?;
-            if !kinds.contains(&k) {
-                kinds.push(k);
-            }
-        }
-        if kinds.is_empty() {
-            kinds.push(Kind::Mail);
-        }
+        let kinds = parse_kinds(input.include.as_deref().unwrap_or_default())?;
         let limit = input.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
         let acct = self.account(d, input.account.as_deref()).await?;
         let user = d.user.user_id.clone();
-        let store = &self.inner.checkpoints;
-        let now = Utc::now().timestamp();
-
         let mailbox_ref = input
             .mailbox
             .as_deref()
             .map(str::trim)
             .filter(|m| !m.is_empty());
+        let check = Check {
+            name: &name,
+            kinds: Some(kinds),
+            mailbox: mailbox_ref,
+            first_check_since: input.first_check_since.as_deref(),
+            limit,
+            peek: false,
+        };
+        let news = self.news(&user, &acct, check).await?;
+        json(&news.result)
+    }
+
+    /// What whats_new reports for a checkpoint now, without changing the checkpoint.
+    pub(super) async fn peek_news(
+        &self,
+        user: &str,
+        acct: &Account,
+        name: &str,
+        kinds: Option<Vec<Kind>>,
+    ) -> Result<News, Stop> {
+        let check = Check {
+            name,
+            kinds,
+            mailbox: None,
+            first_check_since: None,
+            limit: MAX_LIMIT,
+            peek: true,
+        };
+        self.news(user, acct, check).await
+    }
+
+    async fn news(&self, user: &str, acct: &Account, check: Check<'_>) -> Result<News, Stop> {
+        let Check {
+            name,
+            kinds,
+            mut mailbox,
+            first_check_since,
+            limit,
+            peek,
+        } = check;
+        let name = name.to_string();
+        let user = user.to_string();
+        let store = &self.inner.checkpoints;
+        let now = Utc::now().timestamp();
+        let existing = store.load(&user, &acct.email, &name).await?;
+        // A peek follows the checkpoint as whats_new last used it.
+        let kinds = match kinds {
+            Some(k) => k,
+            None => existing
+                .as_ref()
+                .map_or_else(|| vec![Kind::Mail], Checkpoint::kinds),
+        };
+        let stored_mailbox = existing.as_ref().and_then(|c| c.mailbox.clone());
+        if peek {
+            mailbox = stored_mailbox.as_deref();
+        }
+        let mailbox_ref = mailbox;
         if mailbox_ref.is_some() && !kinds.contains(&Kind::Mail) {
             return Err(Stop::msg("mailbox applies to mail: include \"mail\""));
         }
@@ -565,19 +685,13 @@ impl MailServer {
             None => (vec![], None),
         };
 
-        let existing = store.load(&user, &acct.email, &name).await?;
         let first = existing.is_none();
         let mut cp = existing.unwrap_or_else(|| Checkpoint {
             since: now - FIRST_CHECK_HOURS * 3600,
             mailbox: mailbox_id.clone(),
             ..Default::default()
         });
-        if first
-            && let Some(s) = input
-                .first_check_since
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-        {
+        if first && let Some(s) = first_check_since.filter(|s| !s.trim().is_empty()) {
             cp.since = parse_since(s)?;
         }
         if kinds.contains(&Kind::Mail) && cp.mailbox != mailbox_id {
@@ -631,10 +745,7 @@ impl MailServer {
                         )));
                     }
                     let id = acct.client.primary_account(jmap::CAP_CALENDARS).await?;
-                    let cal = CalContext {
-                        acct: acct.clone(),
-                        id,
-                    };
+                    let cal = CalContext::primary(acct.clone(), id);
                     self.object_news(
                         Kind::Calendar,
                         &cal.acct.client,
@@ -672,10 +783,7 @@ impl MailServer {
                         )));
                     }
                     let id = acct.client.primary_account(jmap::CAP_CONTACTS).await?;
-                    let cc = ContactsContext {
-                        acct: acct.clone(),
-                        id,
-                    };
+                    let cc = ContactsContext::primary(acct.clone(), id);
                     self.object_news(
                         Kind::Contacts,
                         &cc.acct.client,
@@ -728,6 +836,19 @@ impl MailServer {
             seen: new_seen,
         };
         let nothing = found.iter().all(|(_, f)| f.is_empty());
+        let mut items = BTreeSet::new();
+        for (k, f) in &found {
+            for id in f.pending.ids.iter().chain(&f.removed) {
+                items.insert(format!("{k:?}:{id}"));
+            }
+            if f.more > 0 {
+                items.insert(format!("{k:?}+{}", f.more));
+            }
+        }
+        if peek {
+            return Ok(News { result: res, items });
+        }
+        cp.kinds = kinds;
         let mut more = false;
         for (k, f) in found {
             let (items, removed, more_key) = match k {
@@ -758,11 +879,17 @@ impl MailServer {
             .into();
             cp.pending = Some(pending);
         }
+        if let Some(m) = &mail_ctx
+            && let Some(h) = self.filter_hint(&user, m).await
+        {
+            res["filter_suggestions"] = h;
+            notes.push("Mail is often filed by hand: suggest_filters proposes Sieve rules for it; ask the user before installing one.".into());
+        }
         if !notes.is_empty() {
             res["notes"] = notes.into();
         }
         store.save(&user, &acct.email, &name, &cp).await?;
-        json(&res)
+        Ok(News { result: res, items })
     }
 
     /// New mail anywhere (except quiet mailboxes), from JMAP email changes.

@@ -83,7 +83,7 @@ pub struct SieveInput {
 }
 
 impl MailContext {
-    async fn sieve_scripts(&self) -> anyhow::Result<Vec<SieveScript>> {
+    pub(super) async fn sieve_scripts(&self) -> anyhow::Result<Vec<SieveScript>> {
         let mut r = Request::new();
         let gid = r.invoke("SieveScript/get", json!({"accountId": self.id}));
         Ok(self
@@ -222,19 +222,9 @@ impl MailServer {
             }
             "get" => {
                 let s = find()?;
-                let bytes = m
-                    .c()
-                    .download_bytes(
-                        &m.id,
-                        &s.blob_id,
-                        &format!("{}.sieve", name_of(s)),
-                        "application/sieve",
-                        1 << 20,
-                    )
-                    .await?;
+                let content = m.sieve_content(s).await?;
                 return json(
-                    &json!({"id": s.id, "name": name_of(s), "active": s.is_active,
-                                    "content": String::from_utf8_lossy(&bytes)}),
+                    &json!({"id": s.id, "name": name_of(s), "active": s.is_active, "content": content}),
                 );
             }
             "put" | "activate" | "deactivate" | "delete" => {}
@@ -297,39 +287,15 @@ impl MailServer {
         .await?;
 
         if action == "put" {
-            let blob = m
-                .c()
-                .upload(&m.id, "application/sieve", content.into_bytes())
+            let id = m
+                .save_sieve(
+                    (!want_id.is_empty()).then_some(want_id.as_str()),
+                    &name,
+                    content,
+                    input.activate,
+                )
                 .await?;
-            let mut r = Request::new();
-            let vid = r.invoke(
-                "SieveScript/validate",
-                json!({"accountId": m.id, "blobId": blob}),
-            );
-            let v: SieveValidateResponse = m.c().call(r).await?.get(&vid)?;
-            if let Some(e) = v.error {
-                return Err(Stop::msg(format!(
-                    "invalid Sieve script: {}",
-                    e.description.unwrap_or(e.kind)
-                )));
-            }
-            let target = if want_id.is_empty() {
-                set.insert(
-                    "create".into(),
-                    json!({"new": {"name": name, "blobId": blob}}),
-                );
-                "#new".to_string()
-            } else {
-                let mut p = json!({"blobId": blob});
-                if !name.is_empty() {
-                    p["name"] = name.into();
-                }
-                set.insert("update".into(), json!({want_id.clone(): p}));
-                want_id.clone()
-            };
-            if input.activate {
-                set.insert("onSuccessActivateScript".into(), target.into());
-            }
+            return json(&json!({"done": action, "id": id}));
         }
         let mut r = Request::new();
         let sid = r.invoke("SieveScript/set", Value::Object(set));
@@ -337,10 +303,82 @@ impl MailServer {
         if let Some(e) = set_errors([&out.not_created, &out.not_updated, &out.not_destroyed]) {
             return Err(Stop::msg(e));
         }
-        let mut result = json!({"done": action});
-        if let Some(c) = out.created("new") {
-            result["id"] = c.id.clone().into();
+        json(&json!({"done": action}))
+    }
+}
+
+impl MailContext {
+    /// Validates a Sieve script, then saves it: a new script, or the script `id` replaced (its
+    /// name kept when `name` is empty). Optionally makes it the active one. Returns its id.
+    pub(super) async fn save_sieve(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        content: String,
+        activate: bool,
+    ) -> Result<String, Stop> {
+        let blob = self
+            .c()
+            .upload(&self.id, "application/sieve", content.into_bytes())
+            .await?;
+        let mut r = Request::new();
+        let vid = r.invoke(
+            "SieveScript/validate",
+            json!({"accountId": self.id, "blobId": blob}),
+        );
+        let v: SieveValidateResponse = self.c().call(r).await?.get(&vid)?;
+        if let Some(e) = v.error {
+            return Err(Stop::msg(format!(
+                "invalid Sieve script: {}",
+                e.description.unwrap_or(e.kind)
+            )));
         }
-        json(&result)
+        let mut set = Map::new();
+        set.insert("accountId".into(), self.id.clone().into());
+        let target = match id {
+            None => {
+                set.insert(
+                    "create".into(),
+                    json!({"new": {"name": name, "blobId": blob}}),
+                );
+                "#new".to_string()
+            }
+            Some(id) => {
+                let mut p = json!({"blobId": blob});
+                if !name.is_empty() {
+                    p["name"] = name.into();
+                }
+                set.insert("update".into(), json!({id: p}));
+                id.to_string()
+            }
+        };
+        if activate {
+            set.insert("onSuccessActivateScript".into(), target.clone().into());
+        }
+        let mut r = Request::new();
+        let sid = r.invoke("SieveScript/set", Value::Object(set));
+        let out: SetResponse = self.c().call(r).await?.get(&sid)?;
+        if let Some(e) = set_errors([&out.not_created, &out.not_updated]) {
+            return Err(Stop::msg(e));
+        }
+        Ok(match out.created("new") {
+            Some(c) => c.id.clone(),
+            None => target,
+        })
+    }
+
+    /// The text of a Sieve script.
+    pub(super) async fn sieve_content(&self, s: &SieveScript) -> anyhow::Result<String> {
+        let bytes = self
+            .c()
+            .download_bytes(
+                &self.id,
+                &s.blob_id,
+                &format!("{}.sieve", s.name.clone().unwrap_or_default()),
+                "application/sieve",
+                1 << 20,
+            )
+            .await?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 }
