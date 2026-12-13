@@ -146,6 +146,15 @@ Tips:
 - Checkpoints are stored in the database in the data directory (in static and stdio modes too, when
   the data directory is writable; otherwise in memory until the server restarts).
 
+### With korps, in a Matrix room
+
+[korps](https://github.com/EmilLindfors/korps) runs an agent from a TOML file, and its
+`korps-matrix` bridge puts that agent in a Matrix room and sends it prompts on a cron schedule.
+`korps-matrix/examples/mail/` there is a ready setup over this server in static mode: it checks the
+inbox every half hour with `whats_new`, posts only when something needs you, and brings
+confirmations (permanent deletion, sending, filters, the automatic reply) to the room, where you
+answer `yes`. korps speaks MCP `2026-07-28`, so confirmations travel as `input_required`.
+
 ### Being told when there is something new
 
 Instead of running on a schedule, an agent can be woken when a checkpoint has news. The resource
