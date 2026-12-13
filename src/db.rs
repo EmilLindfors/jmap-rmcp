@@ -222,13 +222,18 @@ impl Db {
                 )
                 .await?
                 .is_some();
-            if !exists {
-                client
+            if !exists
+                && let Err(e) = client
                     .batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {PG_SCHEMA}"))
                     .await
-                    .with_context(|| {
-                        format!("creating the schema {PG_SCHEMA} (or create it beforehand)")
-                    })?;
+            {
+                // Instances starting together race here: IF NOT EXISTS does not stop the loser
+                // from failing on the catalog's unique index. The schema is there all the same.
+                if e.code() != Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION) {
+                    return Err(anyhow::Error::from(e).context(format!(
+                        "creating the schema {PG_SCHEMA} (or create it beforehand)"
+                    )));
+                }
             }
         }
         let tx = client.transaction().await?;
