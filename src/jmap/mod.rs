@@ -9,6 +9,7 @@ pub mod types;
 use std::{
     collections::{BTreeSet, HashMap},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use anyhow::{Context, anyhow};
@@ -77,6 +78,8 @@ pub struct Session {
     pub download_url: String,
     #[serde(default)]
     pub upload_url: String,
+    #[serde(default)]
+    pub event_source_url: String,
     #[serde(default)]
     pub state: String,
 }
@@ -301,6 +304,39 @@ impl Client {
             return Err(http_error(resp).await.into());
         }
         Ok(resp)
+    }
+
+    /// Opens the server's push stream (RFC 8620 §7.3) for the given data types. The response
+    /// is a long-lived text/event-stream; its reader must time out on missing pings itself.
+    /// Returns None when the server offers no event source.
+    pub async fn event_source(
+        &self,
+        types: &[&str],
+        ping_secs: u64,
+    ) -> anyhow::Result<Option<reqwest::Response>> {
+        let s = self.session().await?;
+        if s.event_source_url.is_empty() {
+            return Ok(None);
+        }
+        let u = s
+            .event_source_url
+            .replace("{types}", &query_escape(&types.join(",")))
+            .replace("{closeafter}", "no")
+            .replace("{ping}", &ping_secs.to_string());
+        let req = self
+            .http
+            .get(u)
+            .header(header::ACCEPT, "text/event-stream")
+            // The client's overall timeout would end the stream.
+            .timeout(Duration::from_secs(365 * 24 * 3600));
+        let resp = self.send(req).await.context("jmap event source")?;
+        if resp.status() != StatusCode::OK {
+            if resp.status() == StatusCode::UNAUTHORIZED {
+                self.invalidate();
+            }
+            return Err(http_error(resp).await.into());
+        }
+        Ok(Some(resp))
     }
 
     /// Downloads a blob into memory, reading at most `limit` bytes (plus one, to detect overflow).

@@ -58,4 +58,5 @@ python3 "$here/changes_test.py"
 python3 "$here/filters_test.py"
 python3 "$here/drive_test.py"
 python3 "$here/sharing_test.py"
+python3 "$here/push_test.py"  # last: it restarts Stalwart
 echo "e2e: done"

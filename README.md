@@ -146,6 +146,34 @@ Tips:
 - Checkpoints are stored in the database in the data directory (in static and stdio modes too, when
   the data directory is writable; otherwise in memory until the server restarts).
 
+### Being told when there is something new
+
+Instead of running on a schedule, an agent can be woken when a checkpoint has news. The resource
+`jmap-mcp://changes/{checkpoint}` says whether `whats_new` has anything for that checkpoint, and
+clients can subscribe to it: with `resources/subscribe`, or with `subscriptions/listen` from
+protocol 2026-07-28 on. The server then sends `notifications/resources/updated` for the resource,
+and the agent calls `whats_new` with that checkpoint, which stays the one place that says what changed.
+
+- While a subscription is open, the server watches the mail account over JMAP push (the session's
+  event source) for changes to emails, mailboxes, calendar events and contacts.
+- After a change it checks what `whats_new` would report, without moving the checkpoint, and
+  notifies only when that holds something it has not announced yet. Flag changes, the assistant's
+  own edits and mail in Sent, Drafts, Trash or Junk wake no one. When mail is already waiting at
+  subscription, the first notification comes at once.
+- A burst of mail gives one notification, or a few: notifications of one subscription are at least
+  10 seconds apart, and the first comes about 2 seconds after the change.
+- A dropped event source is opened again, and each reconnection counts as a possible change, so
+  mail that arrived in between is not missed. A server without an event source is checked every minute.
+- Add `?account=<email>` when several accounts are connected, and `?include=mail,calendar,contacts`
+  for a checkpoint that `whats_new` has not used yet (afterwards it follows what `whats_new` last
+  included). Subscribe after the first `whats_new` of a new checkpoint, or the last day's mail
+  counts as new.
+- Over Streamable HTTP, `resources/subscribe` notifications arrive on the session's GET stream.
+  The server keeps the ones sent while that stream is closed and delivers them when it opens again,
+  for as long as the session lasts. A subscription ends with its session: subscribe again after
+  reconnecting. With `subscriptions/listen`, notifications arrive on that request's stream for as
+  long as it is open.
+
 ### Filter suggestions and Stalwart's out-of-office reply
 
 Stalwart runs one Sieve script at a time, and keeps the out-of-office reply in a script of its own
