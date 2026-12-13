@@ -30,6 +30,8 @@ pub const CAP_CONTACTS: &str = "urn:ietf:params:jmap:contacts";
 pub const CAP_CONTACTS_PARSE: &str = "urn:ietf:params:jmap:contacts:parse";
 pub const CAP_FILENODE: &str = "urn:ietf:params:jmap:filenode";
 pub const CAP_BLOB: &str = "urn:ietf:params:jmap:blob";
+pub const CAP_PRINCIPALS: &str = "urn:ietf:params:jmap:principals";
+pub const CAP_AVAILABILITY: &str = "urn:ietf:params:jmap:principals:availability";
 
 const MAX_RESPONSE_BYTES: usize = 32 << 20;
 
@@ -89,6 +91,8 @@ pub struct SessionAccount {
     pub is_personal: bool,
     #[serde(default)]
     pub is_read_only: bool,
+    #[serde(default)]
+    pub account_capabilities: HashMap<String, Value>,
 }
 
 /// Talks to one JMAP server with one set of credentials.
@@ -153,6 +157,19 @@ impl Client {
         let s = Arc::new(s);
         *self.session.lock().unwrap() = Some(s.clone());
         Ok(s)
+    }
+
+    /// The session, checked first against the server's current session state (with a Core/echo
+    /// call, whose response carries it): accounts others shared with the user since the session
+    /// was read appear in it.
+    pub async fn fresh_session(&self) -> anyhow::Result<Arc<Session>> {
+        if self.session.lock().unwrap().is_some() {
+            let mut r = Request::new();
+            r.invoke("Core/echo", json!({}));
+            // A changed session state drops the cached session.
+            self.call(r).await?;
+        }
+        self.session().await
     }
 
     /// Drops the cached session so the next call refetches it.
@@ -342,6 +359,15 @@ impl Request {
             }
             "SieveScript" => {
                 self.using.insert(CAP_SIEVE);
+            }
+            "Principal" | "ShareNotification" => {
+                self.using.insert(CAP_PRINCIPALS);
+                if method == "Principal/getAvailability" {
+                    self.using.insert(CAP_AVAILABILITY);
+                }
+            }
+            "ParticipantIdentity" | "CalendarEventNotification" => {
+                self.using.insert(CAP_CALENDARS);
             }
             "Calendar" | "CalendarEvent" => {
                 self.using.insert(CAP_CALENDARS);

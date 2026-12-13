@@ -46,12 +46,16 @@ Calendar (when the server supports JMAP Calendars):
 
 | Tool | What it does |
 |---|---|
-| `list_calendars` | Calendars with their time zones; which one is the default |
+| `list_calendars` | Calendars with their time zones; which one is the default; who each is shared with; and calendars others share with the user, with their owner |
 | `search_events` | Events in a time range (default: the next 30 days) and/or by text, sorted by start |
 | `get_event` | One event in full: participants, links, recurrence, reminders |
-| `create_event` | New event: local times plus an IANA time zone, a separate end time zone for flights, all-day dates, locations, reminders, simple recurrence. Likely duplicates are refused |
-| `update_event` | Move, retitle or change an event; only the fields given change |
-| `delete_event` | Delete events, after confirmation |
+| `create_event` | New event: local times plus an IANA time zone, a separate end time zone for flights, all-day dates, locations, reminders, simple recurrence. Likely duplicates are refused. With `invite`, invitations are sent (confirmed) |
+| `update_event` | Move, retitle or change an event; only the fields given change. `invite` adds people. Changes to an event the user organizes are sent to its participants (confirmed) |
+| `delete_event` | Delete events, after confirmation; participants of an event the user organizes are told it is cancelled |
+| `respond_to_invitation` | Accept, tentatively accept or decline an invitation; the reply goes to the organizer (confirmed) |
+| `find_free_time` | When the user and other people are all free, from free/busy information (never event details), within given hours of each day |
+| `share_calendar` | Share a calendar with someone, as free/busy, read or write, or stop sharing (confirmed) |
+| `calendar_notifications` | Events others added, changed or removed in shared calendars, invitations, and calendars or address books shared with the user; dismiss when dealt with |
 
 Contacts (when the server supports JMAP Contacts):
 
@@ -63,6 +67,7 @@ Contacts (when the server supports JMAP Contacts):
 | `create_contact` | New contact with emails, phones, birthday, organization, address, note. A contact with the same email address is not created twice |
 | `update_contact` | Change a contact; add or remove emails and phones, set or clear the birthday. `add_birthday_event` also puts a yearly all-day birthday in the calendar (once) |
 | `delete_contact` | Delete contacts, after confirmation |
+| `share_address_book` | Share an address book with someone, read or write, or stop sharing (confirmed) |
 
 File storage (when the server offers JMAP FileNode, as Stalwart does; the same files are reachable over WebDAV):
 
@@ -87,6 +92,22 @@ For agents run on a schedule:
 |---|---|
 | `whats_new` | What arrived since the last check of a named checkpoint: new emails (leaving out Sent, Drafts, Trash and Junk), and optionally calendar events and contacts added, changed or removed. With `mailbox`, only emails that arrive in or are moved into that folder. Emails with calendar or contact attachments are marked `importable` |
 | `mark_handled` | Moves the checkpoint past a `whats_new` result. Until then the same items are reported again, so a run that stops half-way loses nothing |
+
+### A household calendar
+
+- **Shared calendars and address books.** A calendar someone shares with the user is listed with its
+  owner, and its id (and the ids of its events) look like `account/id`. The user can search, add and
+  change events there like in their own calendars; contacts in shared address books work the same way.
+- **Who people are.** Sharing and free/busy need the other person's account on the same mail server.
+  Stalwart refuses directory queries by default, so a person can be found once they have shared
+  something with the user (the usual case in a household: each shares their calendar with the other
+  once), or when an administrator enables directory queries.
+- **Invitations.** Events stay private unless `invite` lists people. Invitations, changes sent to
+  participants, cancellations and replies to invitations are outgoing messages: like `send_email`
+  they need `--enable-send` and the user's confirmation. People on the same Stalwart server get the
+  invitation straight into their calendar; others get an email.
+- Events added with `import_from_email` are private copies, so there is nothing to answer there:
+  answer the original invitation, which Stalwart files in the calendar when it arrives.
 
 When a booking email has no attachment, the assistant reads it with `get_email` and calls
 `create_event` itself; the server instructions tell it how to give flight times in the departure

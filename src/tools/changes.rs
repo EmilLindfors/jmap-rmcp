@@ -654,10 +654,7 @@ impl MailServer {
                         )));
                     }
                     let id = acct.client.primary_account(jmap::CAP_CALENDARS).await?;
-                    let cal = CalContext {
-                        acct: acct.clone(),
-                        id,
-                    };
+                    let cal = CalContext::primary(acct.clone(), id);
                     self.object_news(
                         Kind::Calendar,
                         &cal.acct.client,
@@ -695,10 +692,7 @@ impl MailServer {
                         )));
                     }
                     let id = acct.client.primary_account(jmap::CAP_CONTACTS).await?;
-                    let cc = ContactsContext {
-                        acct: acct.clone(),
-                        id,
-                    };
+                    let cc = ContactsContext::primary(acct.clone(), id);
                     self.object_news(
                         Kind::Contacts,
                         &cc.acct.client,

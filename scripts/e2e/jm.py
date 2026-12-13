@@ -8,7 +8,8 @@ _ctx = ssl.create_default_context(); _ctx.check_hostname = False; _ctx.verify_mo
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=_ctx))
 USING = ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:sieve",
          "urn:ietf:params:jmap:vacationresponse", "urn:ietf:params:jmap:filenode",
-         "urn:ietf:params:jmap:calendars", "urn:ietf:params:jmap:principals"]
+         "urn:ietf:params:jmap:calendars", "urn:ietf:params:jmap:principals",
+         "urn:ietf:params:jmap:principals:availability", "urn:ietf:params:jmap:contacts"]
 
 
 def raw(url, body=None, ctype="application/json", user=USER, pw=PW):

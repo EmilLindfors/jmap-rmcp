@@ -212,38 +212,147 @@ pub struct DeleteContactInput {
 }
 
 /// The contacts account of a connected login.
+/// The address-book accounts of a connected login: its own, and those others share with it.
+/// Address books and contacts of a shared account are named "account/id".
 pub struct ContactsContext {
     pub acct: Account,
     pub id: String,
+    /// Other accounts with address books, shared with the user: (account id, owner's name).
+    pub shared: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
 pub struct BookInfo {
+    /// The id shown to the assistant ("account/id" in a shared account).
     pub id: String,
+    pub raw_id: String,
+    pub account: String,
+    pub owner: Option<String>,
+    pub share_with: Map<String, Value>,
+    pub may_share: bool,
     pub name: String,
     pub is_default: bool,
     pub may_write: bool,
 }
 
 impl ContactsContext {
+    /// Only the user's own address books.
+    pub fn primary(acct: Account, id: String) -> Self {
+        Self {
+            acct,
+            id,
+            shared: vec![],
+        }
+    }
+
     pub fn c(&self) -> &Arc<Client> {
         &self.acct.client
     }
 
+    fn account_ids(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.id.as_str()).chain(self.shared.iter().map(|(a, _)| a.as_str()))
+    }
+
+    pub fn qualify(&self, account: &str, id: &str) -> String {
+        if account == self.id {
+            id.to_string()
+        } else {
+            format!("{account}/{id}")
+        }
+    }
+
+    pub fn split(&self, shown: &str) -> Result<(String, String), Stop> {
+        match shown.split_once('/') {
+            None => Ok((self.id.clone(), shown.to_string())),
+            Some((a, id)) if self.shared.iter().any(|(x, _)| x == a) => {
+                Ok((a.to_string(), id.to_string()))
+            }
+            Some(_) => Err(Stop::msg(format!(
+                "unknown id {shown:?}: the address book it belongs to is not shared with this account (any more)"
+            ))),
+        }
+    }
+
+    fn show_card(&self, account: &str, mut card: Value) -> Value {
+        if account == self.id {
+            return card;
+        }
+        if let Some(id) = card["id"].as_str() {
+            card["id"] = self.qualify(account, id).into();
+        }
+        if let Some(b) = card["addressBookIds"].as_object() {
+            card["addressBookIds"] = Value::Object(
+                b.iter()
+                    .map(|(k, v)| (self.qualify(account, k), v.clone()))
+                    .collect(),
+            );
+        }
+        card
+    }
+
+    fn split_book_ids(&self, ids: &Value) -> Result<(String, Value), Stop> {
+        let mut account: Option<String> = None;
+        let mut out = Map::new();
+        for (k, v) in ids.as_object().into_iter().flatten() {
+            let (a, id) = self.split(k)?;
+            if account.as_ref().is_some_and(|x| *x != a) {
+                return Err(Stop::msg(
+                    "a contact cannot be in address books of different owners",
+                ));
+            }
+            account = Some(a);
+            out.insert(id, v.clone());
+        }
+        Ok((
+            account.unwrap_or_else(|| self.id.clone()),
+            Value::Object(out),
+        ))
+    }
+
     pub async fn books(&self) -> anyhow::Result<Vec<BookInfo>> {
         let mut r = Request::new();
-        let g = r.invoke("AddressBook/get", json!({"accountId": self.id}));
-        let list = self.c().call(r).await?.get::<GetResponse<Value>>(&g)?.list;
-        Ok(list
-            .iter()
-            .map(|b| BookInfo {
-                id: b["id"].as_str().unwrap_or_default().into(),
-                name: b["name"].as_str().unwrap_or_default().into(),
-                is_default: b["isDefault"].as_bool().unwrap_or(false),
-                may_write: b["myRights"].is_null()
-                    || b["myRights"]["mayWrite"].as_bool().unwrap_or(false),
+        let calls: Vec<(String, String)> = self
+            .account_ids()
+            .map(|a| {
+                (
+                    a.to_string(),
+                    r.invoke("AddressBook/get", json!({"accountId": a})),
+                )
             })
-            .collect())
+            .collect();
+        let resp = self.c().call(r).await?;
+        let mut out = Vec::new();
+        for (account, g) in calls {
+            let list = match resp.get::<GetResponse<Value>>(&g) {
+                Ok(l) => l.list,
+                Err(e) if account != self.id => {
+                    tracing::debug!("address books of shared account {account}: {e:#}");
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let owner = self
+                .shared
+                .iter()
+                .find(|(a, _)| *a == account)
+                .map(|(_, n)| n.clone());
+            out.extend(list.iter().map(|b| {
+                let raw: String = b["id"].as_str().unwrap_or_default().into();
+                BookInfo {
+                    id: self.qualify(&account, &raw),
+                    raw_id: raw,
+                    account: account.clone(),
+                    owner: owner.clone(),
+                    share_with: b["shareWith"].as_object().cloned().unwrap_or_default(),
+                    may_share: b["myRights"]["mayShare"].as_bool().unwrap_or(false),
+                    name: b["name"].as_str().unwrap_or_default().into(),
+                    is_default: b["isDefault"].as_bool().unwrap_or(false),
+                    may_write: b["myRights"].is_null()
+                        || b["myRights"]["mayWrite"].as_bool().unwrap_or(false),
+                }
+            }));
+        }
+        Ok(out)
     }
 
     pub async fn book(&self, name: Option<&str>) -> Result<BookInfo, Stop> {
@@ -257,6 +366,11 @@ impl ContactsContext {
             return books
                 .iter()
                 .find(|b| b.id == n)
+                .or_else(|| {
+                    books
+                        .iter()
+                        .find(|b| b.owner.is_none() && b.name.eq_ignore_ascii_case(n))
+                })
                 .or_else(|| books.iter().find(|b| b.name.eq_ignore_ascii_case(n)))
                 .cloned()
                 .ok_or_else(|| {
@@ -267,19 +381,45 @@ impl ContactsContext {
         }
         books
             .iter()
-            .find(|b| b.is_default && b.may_write)
-            .or_else(|| books.iter().find(|b| b.may_write))
+            .find(|b| b.owner.is_none() && b.is_default && b.may_write)
+            .or_else(|| books.iter().find(|b| b.owner.is_none() && b.may_write))
             .cloned()
             .ok_or_else(|| Stop::msg("this account has no writable address book"))
     }
 
+    /// Contacts by shown id, with shown ids.
     pub async fn cards(&self, ids: &[String]) -> anyhow::Result<Vec<Value>> {
-        if ids.is_empty() {
+        let mut by_account: Vec<(String, Vec<String>)> = Vec::new();
+        for shown in ids {
+            let Ok((a, id)) = self.split(shown) else {
+                continue;
+            };
+            match by_account.iter_mut().find(|(x, _)| *x == a) {
+                Some((_, v)) => v.push(id),
+                None => by_account.push((a, vec![id])),
+            }
+        }
+        if by_account.is_empty() {
             return Ok(vec![]);
         }
         let mut r = Request::new();
-        let g = r.invoke("ContactCard/get", json!({"accountId": self.id, "ids": ids}));
-        Ok(self.c().call(r).await?.get::<GetResponse<Value>>(&g)?.list)
+        let calls: Vec<(String, String)> = by_account
+            .iter()
+            .map(|(a, ids)| {
+                (
+                    a.clone(),
+                    r.invoke("ContactCard/get", json!({"accountId": a, "ids": ids})),
+                )
+            })
+            .collect();
+        let resp = self.c().call(r).await?;
+        let mut out = Vec::new();
+        for (a, g) in calls {
+            for card in resp.get::<GetResponse<Value>>(&g)?.list {
+                out.push(self.show_card(&a, card));
+            }
+        }
+        Ok(out)
     }
 
     pub async fn card(&self, id: &str) -> Result<Value, Stop> {
@@ -290,35 +430,40 @@ impl ContactsContext {
             .ok_or_else(|| Stop::msg(format!("contact {id} not found")))
     }
 
-    pub async fn query(
+    /// Contacts of one account matching a filter; shown ids.
+    pub async fn query_in(
         &self,
+        account: &str,
         filter: Value,
         limit: usize,
     ) -> anyhow::Result<(Vec<String>, Option<u64>)> {
         let mut r = Request::new();
         let q = r.invoke(
             "ContactCard/query",
-            json!({"accountId": self.id, "filter": filter, "limit": limit, "calculateTotal": true}),
+            json!({"accountId": account, "filter": filter, "limit": limit, "calculateTotal": true}),
         );
         let resp = self.c().call(r).await?.get::<Value>(&q)?;
         let ids = resp["ids"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|i| i.as_str().map(str::to_owned))
+            .filter_map(|i| i.as_str().map(|i| self.qualify(account, i)))
             .collect();
         Ok((ids, resp["total"].as_u64()))
     }
 
-    pub async fn create(&self, card: Value) -> Result<String, Stop> {
+    /// Creates a contact in the account of its address book; returns its shown id.
+    pub async fn create(&self, mut card: Value) -> Result<String, Stop> {
+        let (account, books) = self.split_book_ids(&card["addressBookIds"])?;
+        card["addressBookIds"] = books;
         let mut r = Request::new();
         let s = r.invoke(
             "ContactCard/set",
-            json!({"accountId": self.id, "create": {"k": card}}),
+            json!({"accountId": account, "create": {"k": card}}),
         );
         let resp = self.c().call(r).await?.get::<Value>(&s)?;
         if let Some(id) = resp["created"]["k"]["id"].as_str() {
-            return Ok(id.to_string());
+            return Ok(self.qualify(&account, id));
         }
         Err(Stop::msg(format!(
             "the server refused the contact: {}",
@@ -326,11 +471,22 @@ impl ContactsContext {
         )))
     }
 
-    pub async fn update(&self, id: &str, patch: Map<String, Value>) -> Result<(), Stop> {
+    pub async fn update(&self, shown: &str, mut patch: Map<String, Value>) -> Result<(), Stop> {
+        let (account, id) = self.split(shown)?;
+        if let Some(b) = patch.get("addressBookIds").cloned() {
+            let (a, books) = self.split_book_ids(&b)?;
+            if a != account {
+                return Err(Stop::msg(
+                    "a contact cannot be moved to an address book of another owner",
+                ));
+            }
+            patch.insert("addressBookIds".into(), books);
+        }
+        let id = id.as_str();
         let mut r = Request::new();
         let s = r.invoke(
             "ContactCard/set",
-            json!({"accountId": self.id, "update": {id: patch}}),
+            json!({"accountId": account, "update": {id: patch}}),
         );
         let resp = self.c().call(r).await?.get::<Value>(&s)?;
         if resp["updated"].get(id).is_some() {
@@ -346,6 +502,15 @@ impl ContactsContext {
     /// filter goes through the full-text index, which servers such as Stalwart update a few
     /// seconds after a write, so contacts not found that way are looked for by listing them.
     pub async fn with_emails(&self, emails: &[String]) -> anyhow::Result<Vec<Value>> {
+        self.with_emails_in(&self.id.clone(), emails).await
+    }
+
+    /// Like with_emails, in one account.
+    pub async fn with_emails_in(
+        &self,
+        account: &str,
+        emails: &[String],
+    ) -> anyhow::Result<Vec<Value>> {
         let matches = |c: &Value| {
             c["emails"]
                 .as_object()
@@ -361,7 +526,7 @@ impl ContactsContext {
         };
         let mut ids = Vec::new();
         for e in emails {
-            for id in self.query(json!({"email": e}), 10).await?.0 {
+            for id in self.query_in(account, json!({"email": e}), 10).await?.0 {
                 if !ids.contains(&id) {
                     ids.push(id);
                 }
@@ -382,11 +547,11 @@ impl ContactsContext {
             let mut r = Request::new();
             let q = r.invoke(
                 "ContactCard/query",
-                json!({"accountId": self.id, "position": position, "limit": PAGE}),
+                json!({"accountId": account, "position": position, "limit": PAGE}),
             );
             let g = r.invoke(
                 "ContactCard/get",
-                json!({"accountId": self.id, "#ids": {"resultOf": q, "name": "ContactCard/query", "path": "/ids"},
+                json!({"accountId": account, "#ids": {"resultOf": q, "name": "ContactCard/query", "path": "/ids"},
                        "properties": ["id", "emails"]}),
             );
             let resp = self.c().call(r).await?;
@@ -395,7 +560,7 @@ impl ContactsContext {
             let hits: Vec<String> = list
                 .iter()
                 .filter(|c| matches(c))
-                .filter_map(|c| c["id"].as_str().map(str::to_owned))
+                .filter_map(|c| c["id"].as_str().map(|i| self.qualify(account, i)))
                 .collect();
             if !hits.is_empty() {
                 return self.cards(&hits).await;
@@ -705,7 +870,15 @@ impl MailServer {
             )));
         }
         let id = acct.client.primary_account(jmap::CAP_CONTACTS).await?;
-        Ok(ContactsContext { acct, id })
+        let session = acct.client.fresh_session().await?;
+        let mut shared: Vec<(String, String)> = session
+            .accounts
+            .iter()
+            .filter(|(k, v)| **k != id && v.account_capabilities.contains_key(jmap::CAP_CONTACTS))
+            .map(|(k, v)| (k.clone(), v.name.clone()))
+            .collect();
+        shared.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(ContactsContext { acct, id, shared })
     }
 
     pub(super) async fn list_address_books(
@@ -714,17 +887,24 @@ impl MailServer {
         input: ListAddressBooksInput,
     ) -> Result<CallToolResult, Stop> {
         let c = self.contacts(d, input.account.as_deref()).await?;
+        let who = super::sharing::principal_names(&c.acct).await;
         let out: Vec<Value> = c
             .books()
             .await?
             .iter()
             .map(|b| {
                 let mut v = json!({"id": b.id, "name": b.name});
-                if b.is_default {
+                if b.is_default && b.owner.is_none() {
                     v["default"] = true.into();
                 }
                 if !b.may_write {
                     v["read_only"] = true.into();
+                }
+                if let Some(o) = &b.owner {
+                    v["owner"] = o.clone().into();
+                }
+                if !b.share_with.is_empty() {
+                    v["shared_with"] = super::sharing::shared_with_view(&b.share_with, &who);
                 }
                 v
             })
@@ -749,20 +929,40 @@ impl MailServer {
             }
         }
         let books = c.books().await?;
+        let mut accounts: Vec<String> = std::iter::once(c.id.clone())
+            .chain(c.shared.iter().map(|(a, _)| a.clone()))
+            .collect();
+        let mut book_id = None;
         if let Some(n) = input
             .address_book
             .as_deref()
             .filter(|n| !n.trim().is_empty())
         {
-            filter.insert("inAddressBook".into(), c.book(Some(n)).await?.id.into());
+            let b = c.book(Some(n)).await?;
+            filter.insert("inAddressBook".into(), b.raw_id.clone().into());
+            accounts = vec![b.account.clone()];
+            book_id = Some(b.id);
         }
         let limit = input.limit.unwrap_or(50).clamp(1, 200);
-        let book_id = filter
-            .get("inAddressBook")
-            .and_then(|b| b.as_str())
-            .map(str::to_owned);
         let email_only = filter.keys().all(|k| k == "email" || k == "inAddressBook");
-        let (mut ids, total) = c.query(Value::Object(filter), limit).await?;
+        let mut ids = Vec::new();
+        let mut total: Option<u64> = None;
+        for a in &accounts {
+            if ids.len() >= limit {
+                break;
+            }
+            match c
+                .query_in(a, Value::Object(filter.clone()), limit - ids.len())
+                .await
+            {
+                Ok((found, t)) => {
+                    ids.extend(found);
+                    total = Some(total.unwrap_or(0) + t.unwrap_or(0));
+                }
+                Err(e) if *a != c.id => tracing::debug!("contacts of shared account {a}: {e:#}"),
+                Err(e) => return Err(e.into()),
+            }
+        }
         let mut cards = c.cards(&ids).await?;
         // The email filter goes through the full-text index, which can lag a few seconds
         // behind writes: look a missing address up directly.
@@ -774,7 +974,7 @@ impl MailServer {
                 .map(str::trim)
                 .filter(|e| !e.is_empty())
         {
-            cards = c.with_emails(&[e.to_owned()]).await?;
+            cards = c.with_emails_in(&accounts[0], &[e.to_owned()]).await?;
             cards.retain(|k| {
                 book_id
                     .as_ref()
@@ -857,13 +1057,19 @@ impl MailServer {
             .map(birthday_entry)
             .transpose()?;
 
+        let book = c.book(input.address_book.as_deref()).await?;
         if !input.allow_duplicate && !input.emails.is_empty() {
             let addrs: Vec<String> = input
                 .emails
                 .iter()
                 .map(|e| e.address.trim().to_string())
                 .collect();
-            if let Some(existing) = c.with_emails(&addrs).await?.into_iter().next() {
+            if let Some(existing) = c
+                .with_emails_in(&book.account, &addrs)
+                .await?
+                .into_iter()
+                .next()
+            {
                 let names: HashMap<String, String> = c
                     .books()
                     .await?
@@ -878,7 +1084,6 @@ impl MailServer {
             }
         }
 
-        let book = c.book(input.address_book.as_deref()).await?;
         let kind = if name.is_none() && organization.is_some() {
             "org"
         } else {
@@ -1168,13 +1373,30 @@ impl MailServer {
             "Deleting contacts",
         )
         .await?;
-        let ids: Vec<&str> = cards.iter().filter_map(|k| k["id"].as_str()).collect();
+        let mut by_account: Vec<(String, Vec<String>)> = Vec::new();
+        for k in &cards {
+            let (a, id) = c.split(k["id"].as_str().unwrap_or_default())?;
+            match by_account.iter_mut().find(|(x, _)| *x == a) {
+                Some((_, v)) => v.push(id),
+                None => by_account.push((a, vec![id])),
+            }
+        }
         let mut r = Request::new();
-        let s = r.invoke(
-            "ContactCard/set",
-            json!({"accountId": c.id, "destroy": ids}),
-        );
-        let raw = c.c().call(r).await?.get::<Value>(&s)?;
+        let calls: Vec<String> = by_account
+            .iter()
+            .map(|(a, ids)| r.invoke("ContactCard/set", json!({"accountId": a, "destroy": ids})))
+            .collect();
+        let resp = c.c().call(r).await?;
+        let mut raw = json!({"destroyed": [], "notDestroyed": {}});
+        for s in &calls {
+            let part = resp.get::<Value>(s)?;
+            for d in part["destroyed"].as_array().into_iter().flatten() {
+                raw["destroyed"].as_array_mut().unwrap().push(d.clone());
+            }
+            for (k, v) in part["notDestroyed"].as_object().into_iter().flatten() {
+                raw["notDestroyed"][k] = v.clone();
+            }
+        }
         let destroyed = raw["destroyed"].as_array().map_or(0, |a| a.len());
         if let Some(fail) = raw["notDestroyed"].as_object().filter(|m| !m.is_empty()) {
             let errs: Vec<String> = fail

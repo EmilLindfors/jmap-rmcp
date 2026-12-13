@@ -1,7 +1,8 @@
 //! Calendars and events (JMAP Calendars, JSCalendar RFC 8984).
 //!
-//! Events are created with `sendSchedulingMessages: false` and without participants: nothing
-//! this server does on a calendar sends a message to anyone.
+//! Events are private (no participants, `sendSchedulingMessages: false`) unless the user invites
+//! people: then the server sends invitations, and later changes or a deletion are sent to them,
+//! each time after the user's confirmation and only when sending is enabled.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -22,7 +23,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         tool::<ListCalendarsInput>(
             "list_calendars",
-            "List the calendars of the account, with the default one.".into(),
+            "List the calendars of the account, with the default one, who each is shared with, and the calendars others share with the user (with their owner).".into(),
             read_only("List calendars"),
         ),
         tool::<SearchEventsInput>(
@@ -40,17 +41,17 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool::<CreateEventInput>(
             "create_event",
-            "Add an event to a calendar, for example a flight, hotel stay or appointment found in an email. Give start as YYYY-MM-DD for an all-day event, or a local time YYYY-MM-DDTHH:MM with time_zone (IANA, e.g. Europe/Oslo); for a flight, give end in the arrival's local time with end_time_zone. Without time_zone a local time is floating (same clock time in every zone). An event with the same title and start is not created twice. No invitations are sent.".into(),
+            "Add an event to a calendar, for example a flight, hotel stay or appointment found in an email. Give start as YYYY-MM-DD for an all-day event, or a local time YYYY-MM-DDTHH:MM with time_zone (IANA, e.g. Europe/Oslo); for a flight, give end in the arrival's local time with end_time_zone. Without time_zone a local time is floating (same clock time in every zone). An event with the same title and start is not created twice. No invitations are sent unless invite lists people: then the user confirms first, and each invitee gets an invitation (email, or straight into their calendar on the same server).".into(),
             ToolAnnotations::with_title("Create event").destructive(false).open_world(true),
         ),
         tool::<UpdateEventInput>(
             "update_event",
-            "Change an event: only the fields given change. Changing start keeps the duration unless end or duration is given. Use an empty string to clear location, end_location or description, an empty list to clear reminders, and recurrence \"none\" to stop repeating.".into(),
+            "Change an event: only the fields given change. Changing start keeps the duration unless end or duration is given. Use an empty string to clear location, end_location or description, an empty list to clear reminders, and recurrence \"none\" to stop repeating. invite adds participants and sends them invitations. When the user organizes an event with participants, the change is sent to them (after the user's confirmation).".into(),
             ToolAnnotations::with_title("Update event").destructive(false).idempotent(true).open_world(true),
         ),
         tool::<DeleteEventInput>(
             "delete_event",
-            "Delete calendar events. Requires the user's explicit confirmation.".into(),
+            "Delete calendar events. Requires the user's explicit confirmation. When the user organizes an event with participants, they are told it is cancelled.".into(),
             ToolAnnotations::with_title("Delete events").destructive(true).open_world(true),
         ),
     ]
@@ -146,6 +147,12 @@ pub struct CreateEventInput {
     /// Create even when an event with the same title and start exists
     #[serde(default)]
     pub allow_duplicate: bool,
+    /// Email addresses of people to invite; they receive invitations (needs sending enabled and the user's confirmation)
+    #[serde(default)]
+    pub invite: Option<Vec<String>>,
+    /// Only when the client cannot ask the user itself: set it after the user explicitly approved sending the invitations
+    #[serde(default)]
+    pub confirm: bool,
 }
 
 #[derive(Deserialize, JsonSchema, Default)]
@@ -188,6 +195,12 @@ pub struct UpdateEventInput {
     /// Move to this calendar (name or id)
     #[serde(default)]
     pub calendar: Option<String>,
+    /// Email addresses of people to add and invite
+    #[serde(default)]
+    pub invite: Option<Vec<String>>,
+    /// Only when the client cannot ask the user itself: set it after the user explicitly approved sending the change to the participants
+    #[serde(default)]
+    pub confirm: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -203,15 +216,28 @@ pub struct DeleteEventInput {
     pub confirm: bool,
 }
 
-/// A calendar account of a connected login.
+/// The calendar accounts of a connected login: its own (primary) account, and accounts others
+/// shared calendars from. Calendars and events of a shared account are named "account/id" to
+/// keep ids unique; those of the primary account keep their plain ids.
 pub struct CalContext {
     pub acct: Account,
     pub id: String,
+    /// Other accounts with calendars, shared with the user: (account id, owner's name).
+    pub shared: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
 pub struct CalendarInfo {
+    /// The id shown to the assistant ("account/id" in a shared account).
     pub id: String,
+    /// The id within its account.
+    pub raw_id: String,
+    pub account: String,
+    /// Whose calendar it is, when it was shared by someone else.
+    pub owner: Option<String>,
+    /// Principal ids it is shared with, and their rights.
+    pub share_with: Map<String, Value>,
+    pub may_share: bool,
     pub name: String,
     pub is_default: bool,
     pub time_zone: Option<String>,
@@ -221,20 +247,121 @@ pub struct CalendarInfo {
 }
 
 impl CalContext {
+    /// Only the user's own calendars.
+    pub fn primary(acct: Account, id: String) -> Self {
+        Self {
+            acct,
+            id,
+            shared: vec![],
+        }
+    }
+
     pub fn c(&self) -> &Arc<Client> {
         &self.acct.client
     }
 
+    fn account_ids(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.id.as_str()).chain(self.shared.iter().map(|(a, _)| a.as_str()))
+    }
+
+    /// The id shown for an object of an account.
+    pub fn qualify(&self, account: &str, id: &str) -> String {
+        if account == self.id {
+            id.to_string()
+        } else {
+            format!("{account}/{id}")
+        }
+    }
+
+    /// The account and the id within it of a shown id.
+    pub fn split(&self, shown: &str) -> Result<(String, String), Stop> {
+        match shown.split_once('/') {
+            None => Ok((self.id.clone(), shown.to_string())),
+            Some((a, id)) if self.shared.iter().any(|(x, _)| x == a) => {
+                Ok((a.to_string(), id.to_string()))
+            }
+            Some(_) => Err(Stop::msg(format!(
+                "unknown id {shown:?}: the calendar it belongs to is not shared with this account (any more)"
+            ))),
+        }
+    }
+
+    /// Rewrites an event of an account to shown ids (its id and calendar ids).
+    fn show_event(&self, account: &str, mut ev: Value) -> Value {
+        if account == self.id {
+            return ev;
+        }
+        if let Some(id) = ev["id"].as_str() {
+            ev["id"] = self.qualify(account, id).into();
+        }
+        if let Some(cals) = ev["calendarIds"].as_object() {
+            ev["calendarIds"] = Value::Object(
+                cals.iter()
+                    .map(|(k, v)| (self.qualify(account, k), v.clone()))
+                    .collect(),
+            );
+        }
+        ev
+    }
+
+    /// Splits shown calendar ids into their account and ids within it; all must be of one account.
+    fn split_calendar_ids(&self, ids: &Value) -> Result<(String, Value), Stop> {
+        let mut account: Option<String> = None;
+        let mut out = Map::new();
+        for (k, v) in ids.as_object().into_iter().flatten() {
+            let (a, id) = self.split(k)?;
+            if account.as_ref().is_some_and(|x| *x != a) {
+                return Err(Stop::msg(
+                    "an event cannot be in calendars of different owners",
+                ));
+            }
+            account = Some(a);
+            out.insert(id, v.clone());
+        }
+        Ok((
+            account.unwrap_or_else(|| self.id.clone()),
+            Value::Object(out),
+        ))
+    }
+
     pub async fn calendars(&self) -> anyhow::Result<Vec<CalendarInfo>> {
         let mut r = Request::new();
-        let g = r.invoke("Calendar/get", json!({"accountId": self.id}));
-        let list = self.c().call(r).await?.get::<GetResponse<Value>>(&g)?.list;
-        Ok(list
-            .iter()
-            .map(|c| {
+        let calls: Vec<(String, String)> = self
+            .account_ids()
+            .map(|a| {
+                (
+                    a.to_string(),
+                    r.invoke("Calendar/get", json!({"accountId": a})),
+                )
+            })
+            .collect();
+        let resp = self.c().call(r).await?;
+        let mut out = Vec::new();
+        for (account, g) in calls {
+            let list = match resp.get::<GetResponse<Value>>(&g) {
+                Ok(l) => l.list,
+                // A calendar shared and then unshared: the account is gone.
+                Err(e) if account != self.id => {
+                    tracing::debug!("calendars of shared account {account}: {e:#}");
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let owner = self
+                .shared
+                .iter()
+                .find(|(a, _)| *a == account)
+                .map(|(_, n)| n.clone());
+            out.extend(list.iter().map(|c| {
                 let rights = &c["myRights"];
+                let raw = str_of(c, "id");
                 CalendarInfo {
-                    id: str_of(c, "id"),
+                    id: self.qualify(&account, &raw),
+                    raw_id: raw,
+                    account: account.clone(),
+                    owner: owner.clone(),
+                    share_with: c["shareWith"].as_object().cloned().unwrap_or_default(),
+                    may_share: rights["mayShare"].as_bool().unwrap_or(false),
                     name: str_of(c, "name"),
                     is_default: c["isDefault"].as_bool().unwrap_or(false),
                     time_zone: c["timeZone"].as_str().map(str::to_owned),
@@ -247,8 +374,9 @@ impl CalContext {
                         .filter(|d| !d.is_empty())
                         .map(str::to_owned),
                 }
-            })
-            .collect())
+            }));
+        }
+        Ok(out)
     }
 
     /// Finds a calendar by id or name; without one, the default (or only writable) calendar.
@@ -264,6 +392,11 @@ impl CalContext {
             return cals
                 .iter()
                 .find(|c| c.id == n)
+                // Own calendars first when names clash.
+                .or_else(|| {
+                    cals.iter()
+                        .find(|c| c.owner.is_none() && c.name.eq_ignore_ascii_case(n))
+                })
                 .or_else(|| cals.iter().find(|c| c.name.eq_ignore_ascii_case(n)))
                 .cloned()
                 .ok_or_else(|| {
@@ -271,22 +404,48 @@ impl CalContext {
                 });
         }
         cals.iter()
-            .find(|c| c.is_default && c.may_write)
-            .or_else(|| cals.iter().find(|c| c.may_write))
+            .find(|c| c.owner.is_none() && c.is_default && c.may_write)
+            .or_else(|| cals.iter().find(|c| c.owner.is_none() && c.may_write))
             .cloned()
             .ok_or_else(|| Stop::msg("this account has no writable calendar"))
     }
 
+    /// Events by shown id, with shown ids.
     pub async fn events(&self, ids: &[String]) -> anyhow::Result<Vec<Value>> {
         if ids.is_empty() {
             return Ok(vec![]);
         }
+        let mut by_account: Vec<(String, Vec<String>)> = Vec::new();
+        for shown in ids {
+            let Ok((a, id)) = self.split(shown) else {
+                continue;
+            };
+            match by_account.iter_mut().find(|(x, _)| *x == a) {
+                Some((_, v)) => v.push(id),
+                None => by_account.push((a, vec![id])),
+            }
+        }
         let mut r = Request::new();
-        let g = r.invoke(
-            "CalendarEvent/get",
-            json!({"accountId": self.id, "ids": ids}),
-        );
-        Ok(self.c().call(r).await?.get::<GetResponse<Value>>(&g)?.list)
+        let calls: Vec<(String, String)> = by_account
+            .iter()
+            .map(|(a, ids)| {
+                (
+                    a.clone(),
+                    r.invoke("CalendarEvent/get", json!({"accountId": a, "ids": ids})),
+                )
+            })
+            .collect();
+        if calls.is_empty() {
+            return Ok(vec![]);
+        }
+        let resp = self.c().call(r).await?;
+        let mut out = Vec::new();
+        for (a, g) in calls {
+            for ev in resp.get::<GetResponse<Value>>(&g)?.list {
+                out.push(self.show_event(&a, ev));
+            }
+        }
+        Ok(out)
     }
 
     pub async fn event(&self, id: &str) -> Result<Value, Stop> {
@@ -297,36 +456,54 @@ impl CalContext {
             .ok_or_else(|| Stop::msg(format!("event {id} not found")))
     }
 
+    /// Events of the user's own calendars matching a filter, by start.
     pub async fn query(
         &self,
+        filter: Value,
+        limit: usize,
+    ) -> anyhow::Result<(Vec<String>, Option<u64>)> {
+        self.query_in(&self.id, filter, limit).await
+    }
+
+    /// Events of one account matching a filter, by start; shown ids.
+    pub async fn query_in(
+        &self,
+        account: &str,
         filter: Value,
         limit: usize,
     ) -> anyhow::Result<(Vec<String>, Option<u64>)> {
         let mut r = Request::new();
         let q = r.invoke(
             "CalendarEvent/query",
-            json!({"accountId": self.id, "filter": filter, "sort": [{"property": "start"}], "limit": limit, "calculateTotal": true}),
+            json!({"accountId": account, "filter": filter, "sort": [{"property": "start"}], "limit": limit, "calculateTotal": true}),
         );
         let resp = self.c().call(r).await?.get::<Value>(&q)?;
         let ids = resp["ids"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|i| i.as_str().map(str::to_owned))
+            .filter_map(|i| i.as_str().map(|i| self.qualify(account, i)))
             .collect();
         Ok((ids, resp["total"].as_u64()))
     }
 
-    /// Creates an event and returns its id.
+    /// Creates an event (in the account of its calendar) and returns its shown id.
     pub async fn create(&self, ev: Value) -> Result<String, Stop> {
+        self.create_with(ev, false).await
+    }
+
+    /// Creates an event; with `send`, the server sends invitations to its participants.
+    pub async fn create_with(&self, mut ev: Value, send: bool) -> Result<String, Stop> {
+        let (account, cals) = self.split_calendar_ids(&ev["calendarIds"])?;
+        ev["calendarIds"] = cals;
         let mut r = Request::new();
         let s = r.invoke(
             "CalendarEvent/set",
-            json!({"accountId": self.id, "create": {"e": ev}, "sendSchedulingMessages": false}),
+            json!({"accountId": account, "create": {"e": ev}, "sendSchedulingMessages": send}),
         );
         let resp = self.c().call(r).await?.get::<Value>(&s)?;
         if let Some(id) = resp["created"]["e"]["id"].as_str() {
-            return Ok(id.to_string());
+            return Ok(self.qualify(&account, id));
         }
         Err(Stop::msg(format!(
             "the server refused the event: {}",
@@ -335,10 +512,31 @@ impl CalContext {
     }
 
     pub async fn update(&self, id: &str, patch: Map<String, Value>) -> Result<(), Stop> {
+        self.update_with(id, patch, false).await
+    }
+
+    /// Changes an event by shown id; with `send`, the server tells the other participants.
+    pub async fn update_with(
+        &self,
+        shown: &str,
+        mut patch: Map<String, Value>,
+        send: bool,
+    ) -> Result<(), Stop> {
+        let (account, id) = self.split(shown)?;
+        if let Some(c) = patch.get("calendarIds").cloned() {
+            let (a, cals) = self.split_calendar_ids(&c)?;
+            if a != account {
+                return Err(Stop::msg(
+                    "an event cannot be moved to a calendar of another owner",
+                ));
+            }
+            patch.insert("calendarIds".into(), cals);
+        }
+        let id = id.as_str();
         let mut r = Request::new();
         let s = r.invoke(
             "CalendarEvent/set",
-            json!({"accountId": self.id, "update": {id: patch}, "sendSchedulingMessages": false}),
+            json!({"accountId": account, "update": {id: patch}, "sendSchedulingMessages": send}),
         );
         let resp = self.c().call(r).await?.get::<Value>(&s)?;
         if resp["updated"].get(id).is_some() {
@@ -549,10 +747,20 @@ pub fn event_view(ev: &Value, cals: &HashMap<String, String>, full: bool) -> Val
                             .map(|a| a.trim_start_matches("mailto:"))
                     })
                     .unwrap_or_default();
-                match (name.is_empty(), addr.is_empty()) {
+                let who = match (name.is_empty(), addr.is_empty()) {
                     (false, false) => format!("{name} <{addr}>"),
                     (true, _) => addr.to_string(),
                     (_, true) => name.to_string(),
+                };
+                let organizer = p["roles"]["owner"].as_bool() == Some(true)
+                    || ev["organizerCalendarAddress"]
+                        .as_str()
+                        .zip(p["calendarAddress"].as_str())
+                        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+                match (organizer, p["participationStatus"].as_str()) {
+                    (true, _) => format!("{who} (organizer)"),
+                    (false, Some(st)) => format!("{who} ({st})"),
+                    (false, None) => who,
                 }
             })
             .collect();
@@ -690,7 +898,36 @@ fn locations(location: Option<&str>, end_location: Option<&str>, end_zone: Optio
     Value::Object(m)
 }
 
+/// A participant key not used by the event yet.
+fn jmap_key(ev: &Value, want: &str) -> String {
+    let used = |k: &str| ev["participants"].get(k).is_some();
+    if !used(want) {
+        return want.to_string();
+    }
+    (1..)
+        .map(|n| format!("{want}-{n}"))
+        .find(|k| !used(k))
+        .unwrap_or_else(|| want.to_string())
+}
+
 impl MailServer {
+    /// Invitations, changes and cancellations go out as messages: like send_email, they need
+    /// sending to be enabled and the user's confirmation.
+    async fn confirm_scheduling(
+        &self,
+        d: &mut Dialog<'_>,
+        msg: &str,
+        confirmed: bool,
+    ) -> Result<(), Stop> {
+        if !self.inner.send_enabled {
+            return Err(Stop::msg(
+                "sending invitations is disabled on this server (the operator can enable it with --enable-send)",
+            ));
+        }
+        d.confirm_or_arg("confirm_schedule", msg, confirmed, "Sending invitations")
+            .await
+    }
+
     pub(super) async fn cal(
         &self,
         d: &mut Dialog<'_>,
@@ -704,7 +941,15 @@ impl MailServer {
             )));
         }
         let id = acct.client.primary_account(jmap::CAP_CALENDARS).await?;
-        Ok(CalContext { acct, id })
+        let session = acct.client.fresh_session().await?;
+        let mut shared: Vec<(String, String)> = session
+            .accounts
+            .iter()
+            .filter(|(k, v)| **k != id && v.account_capabilities.contains_key(jmap::CAP_CALENDARS))
+            .map(|(k, v)| (k.clone(), v.name.clone()))
+            .collect();
+        shared.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(CalContext { acct, id, shared })
     }
 
     pub(super) async fn list_calendars(
@@ -714,12 +959,19 @@ impl MailServer {
     ) -> Result<CallToolResult, Stop> {
         let c = self.cal(d, input.account.as_deref()).await?;
         let cals = c.calendars().await?;
+        let who = super::sharing::principal_names(&c.acct).await;
         let out: Vec<Value> = cals
             .iter()
             .map(|c| {
                 let mut v = json!({"id": c.id, "name": c.name});
-                if c.is_default {
+                if c.is_default && c.owner.is_none() {
                     v["default"] = true.into();
+                }
+                if let Some(o) = &c.owner {
+                    v["owner"] = o.clone().into();
+                }
+                if !c.share_with.is_empty() {
+                    v["shared_with"] = super::sharing::shared_with_view(&c.share_with, &who);
                 }
                 if !c.may_write {
                     v["read_only"] = true.into();
@@ -784,11 +1036,26 @@ impl MailServer {
             filter.insert("text".into(), t.into());
         }
         let cals = c.calendars().await?;
+        let mut accounts: Vec<String> = std::iter::once(c.id.clone())
+            .chain(c.shared.iter().map(|(a, _)| a.clone()))
+            .collect();
         if let Some(name) = input.calendar.as_deref().filter(|n| !n.trim().is_empty()) {
             let cal = c.calendar(Some(name)).await?;
-            filter.insert("inCalendars".into(), json!([cal.id]));
+            filter.insert("inCalendars".into(), json!([cal.raw_id]));
+            accounts = vec![cal.account.clone()];
         }
-        let (ids, total) = c.query(Value::Object(filter.clone()), limit).await?;
+        let mut ids = Vec::new();
+        let mut total: Option<u64> = None;
+        for a in &accounts {
+            match c.query_in(a, Value::Object(filter.clone()), limit).await {
+                Ok((found, t)) => {
+                    ids.extend(found);
+                    total = Some(total.unwrap_or(0) + t.unwrap_or(0));
+                }
+                Err(e) if *a != c.id => tracing::debug!("events of shared account {a}: {e:#}"),
+                Err(e) => return Err(e.into()),
+            }
+        }
         let names: HashMap<String, String> = cals
             .iter()
             .map(|c| (c.id.clone(), c.name.clone()))
@@ -798,9 +1065,22 @@ impl MailServer {
             .iter()
             .filter_map(|e| Some((e["id"].as_str()?, e)))
             .collect();
-        let out: Vec<Value> = ids
+        let mut found: Vec<&Value> = ids
             .iter()
-            .filter_map(|id| by_id.get(id.as_str()))
+            .filter_map(|id| by_id.get(id.as_str()).copied())
+            .collect();
+        if accounts.len() > 1 {
+            // Several accounts: merge by start.
+            found.sort_by_key(|e| {
+                event_start(e).map(|s| {
+                    s.utc()
+                        .unwrap_or_else(|| chrono::TimeZone::from_utc_datetime(&Utc, &s.local))
+                })
+            });
+            found.truncate(limit);
+        }
+        let out: Vec<Value> = found
+            .into_iter()
             .map(|e| event_view(e, &names, false))
             .collect();
         let mut res = json!({"account": c.acct.email, "events": out});
@@ -883,7 +1163,7 @@ impl MailServer {
         });
 
         if !input.allow_duplicate
-            && let Some(dup) = find_duplicate(&c, title, &start).await?
+            && let Some(dup) = find_duplicate(&c, &cal.account, title, &start).await?
         {
             let names: HashMap<String, String> = c
                 .calendars()
@@ -940,10 +1220,32 @@ impl MailServer {
         if let Some(s) = input.show_as.as_deref() {
             ev["freeBusyStatus"] = show_as(s)?.into();
         }
-        let id = c.create(ev).await?;
+        let mut invited = Vec::new();
+        if let Some(list) = input.invite.as_deref().filter(|l| !l.is_empty()) {
+            let me = c.me().await?;
+            invited = super::sharing::invitees(list, &me)?;
+            if !invited.is_empty() {
+                self.confirm_scheduling(
+                    d,
+                    &format!(
+                        "Send invitations to \"{title}\" ({}) to {}?",
+                        jscal::display_local(&start.local_string(), start.all_day),
+                        invited.join(", ")
+                    ),
+                    input.confirm,
+                )
+                .await?;
+                ev["participants"] = super::sharing::participants(&me, &invited);
+                ev["organizerCalendarAddress"] = me.address().into();
+            }
+        }
+        let id = c.create_with(ev, !invited.is_empty()).await?;
         let created = c.event(&id).await?;
         let names: HashMap<String, String> = [(cal.id.clone(), cal.name.clone())].into();
         let mut out = json!({"created": true, "account": c.acct.email, "event": event_view(&created, &names, false)});
+        if !invited.is_empty() {
+            out["invitations_sent"] = json!(invited);
+        }
         if start.time_zone.is_none() && !start.all_day {
             out["note"] =
                 "no time zone was given: the event is floating (same clock time in every zone)"
@@ -1099,19 +1401,94 @@ impl MailServer {
             let cal = c.calendar(Some(name)).await?;
             patch.insert("calendarIds".into(), json!({cal.id: true}));
         }
+        let me = c.me().await?;
+        let mut invited = Vec::new();
+        if let Some(list) = input.invite.as_deref().filter(|l| !l.is_empty()) {
+            let role = super::sharing::role(&ev, &me);
+            if matches!(
+                role,
+                super::sharing::Role::Attendee { .. } | super::sharing::Role::Other
+            ) {
+                return Err(Stop::msg(
+                    "only the organizer can invite people to this event",
+                ));
+            }
+            let already: Vec<String> = match &role {
+                super::sharing::Role::Organizer(others) => others.clone(),
+                _ => vec![],
+            };
+            invited = super::sharing::invitees(list, &me)?;
+            invited.retain(|e| !already.contains(e));
+            if !invited.is_empty() {
+                if matches!(role, super::sharing::Role::Private) {
+                    patch.insert(
+                        "participants".into(),
+                        super::sharing::participants(&me, &invited),
+                    );
+                    patch.insert("organizerCalendarAddress".into(), me.address().into());
+                } else {
+                    let new = super::sharing::participants(&me, &invited);
+                    for (k, p) in new.as_object().into_iter().flatten() {
+                        if k != "organizer" {
+                            patch.insert(format!("participants/{}", jmap_key(&ev, k)), p.clone());
+                        }
+                    }
+                }
+            }
+        }
         if patch.is_empty() {
             return Err(Stop::msg("nothing to change: give at least one field"));
         }
-        c.update(&input.id, patch).await?;
+        // An event the user organizes with others in it: they are told of the change.
+        let mut notified: Vec<String> = Vec::new();
+        let mut note = None;
+        let others = match super::sharing::role(&ev, &me) {
+            super::sharing::Role::Organizer(o) => o,
+            _ => vec![],
+        };
+        if !others.is_empty() || !invited.is_empty() {
+            if self.inner.send_enabled {
+                let title = ev["title"].as_str().unwrap_or_default();
+                let mut parts = Vec::new();
+                if !others.is_empty() {
+                    parts.push(format!("send the change to {}", others.join(", ")));
+                }
+                if !invited.is_empty() {
+                    parts.push(format!("invite {}", invited.join(", ")));
+                }
+                self.confirm_scheduling(
+                    d,
+                    &format!("Change \"{title}\" and {}?", parts.join(" and ")),
+                    input.confirm,
+                )
+                .await?;
+                notified = others.iter().chain(&invited).cloned().collect();
+            } else if !invited.is_empty() {
+                return Err(Stop::msg(
+                    "sending invitations is disabled on this server (the operator can enable it with --enable-send)",
+                ));
+            } else {
+                note = Some(
+                    "the participants were not told of the change: sending is disabled on this server",
+                );
+            }
+        }
+        c.update_with(&input.id, patch, !notified.is_empty())
+            .await?;
         let names: HashMap<String, String> = c
             .calendars()
             .await?
             .into_iter()
             .map(|c| (c.id, c.name))
             .collect();
-        json(
-            &json!({"updated": true, "event": event_view(&c.event(&input.id).await?, &names, false)}),
-        )
+        let mut out = json!({"updated": true, "event": event_view(&c.event(&input.id).await?, &names, false)});
+        if !notified.is_empty() {
+            out["sent_to"] = json!(notified);
+        }
+        if let Some(n) = note {
+            out["note"] = n.into();
+        }
+        json(&out)
     }
 
     pub(super) async fn delete_event(
@@ -1144,12 +1521,30 @@ impl MailServer {
                 )
             })
             .collect();
-        let msg = format!(
+        let me = c.me().await?;
+        let mut told: Vec<String> = Vec::new();
+        for e in &events {
+            if let super::sharing::Role::Organizer(o) = super::sharing::role(e, &me) {
+                for x in o {
+                    if !told.contains(&x) {
+                        told.push(x);
+                    }
+                }
+            }
+        }
+        let send = !told.is_empty() && self.inner.send_enabled;
+        let mut msg = format!(
             "Delete {} event(s) from the calendar of {}?\n{}",
             events.len(),
             c.acct.email,
             lines.join("\n")
         );
+        if send {
+            msg.push_str(&format!(
+                "\n{} will be told that it is cancelled.",
+                told.join(", ")
+            ));
+        }
         d.confirm_or_arg(
             "confirm_delete_event",
             &msg,
@@ -1157,27 +1552,55 @@ impl MailServer {
             "Deleting events",
         )
         .await?;
-        let ids: Vec<&str> = events.iter().filter_map(|e| e["id"].as_str()).collect();
+        let mut by_account: Vec<(String, Vec<String>)> = Vec::new();
+        for e in &events {
+            let (a, id) = c.split(e["id"].as_str().unwrap_or_default())?;
+            match by_account.iter_mut().find(|(x, _)| *x == a) {
+                Some((_, v)) => v.push(id),
+                None => by_account.push((a, vec![id])),
+            }
+        }
         let mut r = Request::new();
-        let s = r.invoke(
-            "CalendarEvent/set",
-            json!({"accountId": c.id, "destroy": ids, "sendSchedulingMessages": false}),
-        );
+        let calls: Vec<String> = by_account
+            .iter()
+            .map(|(a, ids)| {
+                r.invoke(
+                    "CalendarEvent/set",
+                    json!({"accountId": a, "destroy": ids, "sendSchedulingMessages": send}),
+                )
+            })
+            .collect();
         let resp = c.c().call(r).await?;
-        let raw = resp.get::<Value>(&s)?;
-        let destroyed = raw["destroyed"].as_array().map_or(0, |a| a.len());
-        let failed: Option<HashMap<String, jmap::types::SetError>> =
-            serde_json::from_value(raw["notDestroyed"].clone()).unwrap_or_default();
-        if let Some(e) = set_errors([&failed]) {
+        let mut destroyed = 0;
+        let mut failed: HashMap<String, jmap::types::SetError> = HashMap::new();
+        for s in &calls {
+            let raw = resp.get::<Value>(s)?;
+            destroyed += raw["destroyed"].as_array().map_or(0, |a| a.len());
+            let f: Option<HashMap<String, jmap::types::SetError>> =
+                serde_json::from_value(raw["notDestroyed"].clone()).unwrap_or_default();
+            failed.extend(f.unwrap_or_default());
+        }
+        if let Some(e) = set_errors([&Some(failed)]) {
             return Err(Stop::msg(format!("{destroyed} deleted; failed: {e}")));
         }
-        json(&json!({"destroyed": destroyed}))
+        let mut out = json!({"destroyed": destroyed});
+        if send {
+            out["cancellation_sent_to"] = json!(told);
+        } else if !told.is_empty() {
+            out["note"] = format!(
+                "{} were not told of the cancellation: sending is disabled on this server",
+                told.join(", ")
+            )
+            .into();
+        }
+        json(&out)
     }
 }
 
 /// An existing event with the same title starting at the same time.
 async fn find_duplicate(
     c: &CalContext,
+    account: &str,
     title: &str,
     start: &Start,
 ) -> anyhow::Result<Option<Value>> {
@@ -1194,7 +1617,7 @@ async fn find_duplicate(
         "after": jscal::utc_string(&(center - margin)),
         "before": jscal::utc_string(&(center + margin + chrono::Duration::seconds(1))),
     });
-    let (ids, _) = c.query(filter, 50).await?;
+    let (ids, _) = c.query_in(account, filter, 50).await?;
     let want = start.local_string();
     Ok(c.events(&ids).await?.into_iter().find(|e| {
         e["title"]

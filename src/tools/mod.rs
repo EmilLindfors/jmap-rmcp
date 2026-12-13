@@ -14,6 +14,7 @@ mod extra;
 mod filters;
 mod import;
 mod read;
+mod sharing;
 mod write;
 
 use std::{collections::BTreeSet, sync::Arc};
@@ -111,7 +112,10 @@ To keep a document from an email (receipt, warranty, invoice, school letter), ca
 such as Documents/Receipts/2026; search_files and get_file find and read it later (file tools appear when the server has file storage).
 Times: give local times (YYYY-MM-DDTHH:MM) with an IANA time_zone such as Europe/Oslo, or a date for all-day events. \
 For flights, give the departure time in the departure zone and the arrival in end_time_zone.
-create_event and create_contact refuse likely duplicates; search first when unsure. Birthdays go on the contact \
+create_event and create_contact refuse likely duplicates; search first when unsure. \
+Calendars and address books others shared with the user are listed with their owner and ids like \"account/id\". \
+To invite people, give invite (email addresses) to create_event or update_event; answer invitations with respond_to_invitation; \
+find_free_time finds when several people are free. Invitations and replies are sent only after the user confirms. Birthdays go on the contact \
 (birthday, with add_birthday_event for a yearly calendar entry).
 In a scheduled run, call whats_new, deal with each item (import_from_email for emails marked importable), \
 then call mark_handled with the token. When it lists filter_suggestions, offer them to the user (suggest_filters).
@@ -186,9 +190,11 @@ impl MailServer {
         }
         if caps.contains(jmap::CAP_CALENDARS) {
             tools.extend(calendar::tools());
+            tools.extend(sharing::calendar_tools());
         }
         if caps.contains(jmap::CAP_CONTACTS) {
             tools.extend(contacts::tools());
+            tools.extend(sharing::contacts_tools());
         }
         if caps.contains(jmap::CAP_FILENODE) {
             tools.extend(drive::tools());
@@ -228,6 +234,11 @@ impl MailServer {
             "create_event" => self.create_event(d, parse(args)?).await,
             "update_event" => self.update_event(d, parse(args)?).await,
             "delete_event" => self.delete_event(d, parse(args)?).await,
+            "share_calendar" => self.share_calendar(d, parse(args)?).await,
+            "respond_to_invitation" => self.respond_to_invitation(d, parse(args)?).await,
+            "find_free_time" => self.find_free_time(d, parse(args)?).await,
+            "calendar_notifications" => self.calendar_notifications(d, parse(args)?).await,
+            "share_address_book" => self.share_address_book(d, parse(args)?).await,
             "list_address_books" => self.list_address_books(d, parse(args)?).await,
             "search_contacts" => self.search_contacts(d, parse(args)?).await,
             "get_contact" => self.get_contact(d, parse(args)?).await,
