@@ -29,6 +29,7 @@ use crate::mailauth::{MailToken, Meta, Registration};
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001_init.sql"),
     include_str!("../migrations/002_code_family.sql"),
+    include_str!("../migrations/003_checkpoints.sql"),
 ];
 
 /// Errors callers act upon.
@@ -282,6 +283,40 @@ impl Store {
             )
             .map_err(|_| anyhow!("store: cannot decrypt (was the master key replaced?)"))?;
         Ok(serde_json::from_slice(&plain)?)
+    }
+
+    /// The saved state (JSON) of a whats_new checkpoint.
+    pub fn checkpoint(
+        &self,
+        user_id: &str,
+        account: &str,
+        name: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let db = self.db.lock().unwrap();
+        Ok(db
+            .query_row(
+                "SELECT data FROM checkpoints WHERE user_id = ?1 AND account = ?2 AND name = ?3",
+                params![user_id, norm_email(account), name],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Saves the state of a whats_new checkpoint.
+    pub fn save_checkpoint(
+        &self,
+        user_id: &str,
+        account: &str,
+        name: &str,
+        data: &str,
+    ) -> anyhow::Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO checkpoints (user_id, account, name, data, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (user_id, account, name) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
+            params![user_id, norm_email(account), name, data, now()],
+        )?;
+        Ok(())
     }
 
     /// Deletes expired codes, requests and tokens.

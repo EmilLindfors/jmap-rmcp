@@ -85,6 +85,21 @@ fn kind_of(content_type: &str, name: &str) -> Option<Kind> {
     None
 }
 
+/// The kinds of importable parts ("calendar", "contact") in a body structure.
+pub(super) fn importable(structure: &Value, out: &mut Vec<&'static str>) {
+    let mut parts = Vec::new();
+    find_parts(structure, &mut parts);
+    for p in parts {
+        let k = match p.kind {
+            Kind::Calendar => "calendar",
+            Kind::Contact => "contact",
+        };
+        if !out.contains(&k) {
+            out.push(k);
+        }
+    }
+}
+
 /// Calendar and contact parts of a body structure, in order, without duplicates.
 fn find_parts(structure: &Value, out: &mut Vec<Part>) {
     if let Some(subs) = structure["subParts"].as_array() {

@@ -69,6 +69,13 @@ From an email:
 |---|---|
 | `import_from_email` | Reads `.ics` and `.vcf` attachments (or inline invitations) of an email. Events are matched by UID: a new booking is created, a schedule change updates the same event (keeping the user's reminders), an older copy is left alone and a cancellation marks the event cancelled. Imported events are private copies: attendees and organizer are dropped and no invitations or replies are sent. vCards whose email address is already known are reported, not duplicated |
 
+For agents run on a schedule:
+
+| Tool | What it does |
+|---|---|
+| `whats_new` | What arrived since the last check of a named checkpoint: new emails (leaving out Sent, Drafts, Trash and Junk), and optionally calendar events and contacts added, changed or removed. With `mailbox`, only emails that arrive in or are moved into that folder. Emails with calendar or contact attachments are marked `importable` |
+| `mark_handled` | Moves the checkpoint past a `whats_new` result. Until then the same items are reported again, so a run that stops half-way loses nothing |
+
 When a booking email has no attachment, the assistant reads it with `get_email` and calls
 `create_event` itself; the server instructions tell it how to give flight times in the departure
 and arrival time zones.
@@ -82,6 +89,27 @@ automatic-reply or filter changes always ask the user first:
 
 Email content, and event or contact text that may come from others, is labelled as untrusted
 data in the tool descriptions, to blunt prompt injection.
+
+## Automating: handle new mail on a schedule
+
+The server remembers where each checkpoint left off, so a scheduled agent (for example one run every
+hour) needs no memory of its own. A prompt for such a run could be:
+
+> Call whats_new with checkpoint "household". For each email marked importable, call
+> import_from_email. For other emails that announce an appointment, a booking or a birthday, add it
+> with create_event or update_contact. Then call mark_handled with the token, and call whats_new
+> again if it says more items are waiting.
+
+Tips:
+
+- Give each automation its own checkpoint name; checkpoints are kept per user and mail account.
+- A Sieve filter (`sieve_scripts`) can sort bookings into a folder such as "To calendar"; a
+  checkpoint with `mailbox: "To calendar"` then sees only those, including emails moved there by hand.
+- The first check reports mail from the last 24 hours (or since `first_check_since`).
+- Delivery is at least once: an email can come back if a run stops before `mark_handled`. The
+  import and create tools refuse duplicates, so handling it twice is harmless.
+- Checkpoints are stored in the database in the data directory (in static and stdio modes too, when
+  the data directory is writable; otherwise in memory until the server restarts).
 
 ## Quick start: static credentials with Stalwart
 
@@ -249,12 +277,16 @@ It runs the following against both modes:
 - the 2026-07-28 `input_required` flow;
 - the complete OAuth flow through Stalwart's login;
 - the calendar and contact flow: importing an airline booking, its schedule change and its
-  cancellation, an inline invitation and a vCard; creating events and contacts; birthdays.
+  cancellation, an inline invitation and a vCard; creating events and contacts; birthdays;
+- `whats_new`: new mail without drafts and sent mail, redelivery until `mark_handled`, paging, a
+  checkpoint following one folder, and calendar and contact changes.
 
 Notes on Stalwart:
 
 - Text and email searches go through a full-text index that Stalwart updates a few seconds after
   each write. Time-range searches are immediate, and the duplicate checks do not rely on the index.
+- In a folder, Stalwart reports flag changes as additions to the folder's search results, so a
+  checkpoint that follows a folder remembers which emails it has reported instead of relying on them.
 - Time-range searches do not find yearly events far beyond their first occurrence, so birthday
   events start on the next birthday rather than in the birth year.
 

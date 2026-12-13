@@ -96,53 +96,67 @@ fn shutdown_token() -> CancellationToken {
 async fn serve(g: &Global, args: ServeArgs) -> anyhow::Result<()> {
     let env = Env::new(g.net()?);
     let dir = g.data_dir()?;
-    let (auth, backend, keys, mode): (http::Auth, Arc<dyn tools::Backend>, Keys, &'static str) =
-        if args.static_creds.enabled() {
-            let tokens = args.static_creds.api_tokens();
-            if tokens.is_empty() {
-                bail!(
-                    "static credentials mode needs --api-token (JMAP_MCP_API_TOKEN): the bearer token MCP clients send"
-                );
+    #[allow(clippy::type_complexity)]
+    let (auth, backend, keys, mode, db): (
+        http::Auth,
+        Arc<dyn tools::Backend>,
+        Keys,
+        &'static str,
+        Option<Arc<Store>>,
+    ) = if args.static_creds.enabled() {
+        let tokens = args.static_creds.api_tokens();
+        if tokens.is_empty() {
+            bail!(
+                "static credentials mode needs --api-token (JMAP_MCP_API_TOKEN): the bearer token MCP clients send"
+            );
+        }
+        if let Some(short) = tokens.iter().find(|t| t.len() < 16) {
+            bail!(
+                "API token {:?}… is too short: use at least 16 random characters",
+                &short[..short.len().min(3)]
+            );
+        }
+        // A persistent key keeps attachment links and pending confirmations valid across restarts;
+        // without a writable data directory, an ephemeral one does.
+        let (keys, db) = match store::master_key(&dir) {
+            Ok((m, _)) => (Keys::new(m), open_store(&dir, m)),
+            Err(e) => {
+                tracing::warn!("no persistent key ({e:#}): using an ephemeral one");
+                (Keys::new(rand::random()), None)
             }
-            if let Some(short) = tokens.iter().find(|t| t.len() < 16) {
-                bail!(
-                    "API token {:?}… is too short: use at least 16 random characters",
-                    &short[..short.len().min(3)]
-                );
-            }
-            // A persistent key keeps attachment links and pending confirmations valid across restarts;
-            // without a writable data directory, an ephemeral one does.
-            let keys = match store::master_key(&dir) {
-                Ok((m, _)) => Keys::new(m),
-                Err(e) => {
-                    tracing::warn!("no persistent key ({e:#}): using an ephemeral one");
-                    Keys::new(rand::random())
-                }
-            };
-            let b = StaticBackend::connect(&args.static_creds, &env, keys.clone(), LinkMode::Http)
-                .await?;
-            (http::Auth::Static { tokens }, Arc::new(b), keys, "static")
-        } else {
-            let (master, path) = store::master_key(&dir)?;
-            tracing::info!(key = %path.display(), "master key loaded");
-            let st = Arc::new(Store::open(&dir, master).context("opening the database")?);
-            let b = Arc::new(OAuthBackend::new(st.clone(), env.clone()));
-            (
-                http::Auth::OAuth {
-                    store: st,
-                    backend: b.clone(),
-                },
-                b,
-                Keys::new(master),
-                "oauth",
-            )
         };
+        let b =
+            StaticBackend::connect(&args.static_creds, &env, keys.clone(), LinkMode::Http).await?;
+        (
+            http::Auth::Static { tokens },
+            Arc::new(b),
+            keys,
+            "static",
+            db,
+        )
+    } else {
+        let (master, path) = store::master_key(&dir)?;
+        tracing::info!(key = %path.display(), "master key loaded");
+        let st = Arc::new(Store::open(&dir, master).context("opening the database")?);
+        let b = Arc::new(OAuthBackend::new(st.clone(), env.clone()));
+        (
+            http::Auth::OAuth {
+                store: st.clone(),
+                backend: b.clone(),
+            },
+            b,
+            Keys::new(master),
+            "oauth",
+            Some(st),
+        )
+    };
     let server = MailServer::new(Options {
         backend: backend.clone(),
         send_enabled: g.enable_send,
         mode,
         state_key: keys.key("mrtr-request-state"),
         default_user: None,
+        checkpoints: Arc::new(tools::Checkpoints::new(db)),
     });
     let app = http::App::new(
         args.public_url.clone(),
@@ -167,6 +181,14 @@ async fn stdio(g: &Global, args: StaticArgs) -> anyhow::Result<()> {
     let dir = std::env::temp_dir().join(format!("jmap-rmcp-{}", std::process::id()));
     let b =
         Arc::new(StaticBackend::connect(&args, &env, keys.clone(), LinkMode::TempFile(dir)).await?);
+    // Checkpoints of whats_new outlive the process when the data directory is usable.
+    let db = match g.data_dir().and_then(|d| Ok((store::master_key(&d)?, d))) {
+        Ok(((m, _), d)) => open_store(&d, m),
+        Err(e) => {
+            tracing::warn!("no data directory ({e:#}): whats_new checkpoints are kept in memory");
+            None
+        }
+    };
     let server = MailServer::new(Options {
         backend: b,
         send_enabled: g.enable_send,
@@ -176,10 +198,24 @@ async fn stdio(g: &Global, args: StaticArgs) -> anyhow::Result<()> {
             user_id: store::LOCAL_USER.into(),
             base_url: None,
         }),
+        checkpoints: Arc::new(tools::Checkpoints::new(db)),
     });
     let running = server.serve(rmcp::transport::stdio()).await?;
     running.waiting().await?;
     Ok(())
+}
+
+/// Opens the database for whats_new checkpoints, or explains why they stay in memory.
+fn open_store(dir: &std::path::Path, master: [u8; 32]) -> Option<Arc<Store>> {
+    match Store::open(dir, master) {
+        Ok(s) => Some(Arc::new(s)),
+        Err(e) => {
+            tracing::warn!(
+                "cannot open the database ({e:#}): whats_new checkpoints are kept in memory"
+            );
+            None
+        }
+    }
 }
 
 async fn healthcheck(listen: &str) -> anyhow::Result<()> {
