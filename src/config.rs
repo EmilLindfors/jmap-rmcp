@@ -1,0 +1,186 @@
+//! Command line and environment configuration.
+//!
+//! Every flag can also be set with an environment variable `JMAP_MCP_<FLAG>`, so a
+//! deployment of the Go original (`kOlapsis/jmap-mcp`) keeps working unchanged.
+
+use std::{collections::HashMap, net::IpAddr, path::PathBuf};
+
+use anyhow::{Context, bail};
+use clap::{Args, Parser, Subcommand};
+
+use crate::netguard;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "jmap-rmcp",
+    version,
+    about = "MCP server giving AI assistants access to JMAP mailboxes (Stalwart and others)",
+    long_about = None
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+    #[command(flatten)]
+    pub global: Global,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Serve MCP over Streamable HTTP (OAuth bridge, or static credentials when --jmap-server is set)
+    Serve(ServeArgs),
+    /// Serve MCP on standard input and output (needs static credentials)
+    Stdio(StaticArgs),
+    /// Print the token protecting the /admin page
+    AdminToken,
+    /// Exit 0 when the local HTTP server answers /healthz
+    Healthcheck {
+        /// Listen address of the server to probe
+        #[arg(long, env = "JMAP_MCP_LISTEN", default_value = "0.0.0.0:8080")]
+        listen: String,
+    },
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct Global {
+    /// Data directory holding the master key and the database
+    #[arg(long, env = "JMAP_MCP_DATA_DIR", global = true)]
+    pub data_dir: Option<PathBuf>,
+    /// Log level: trace, debug, info, warn or error (or a tracing filter)
+    #[arg(
+        long,
+        env = "JMAP_MCP_LOG_LEVEL",
+        default_value = "info",
+        global = true
+    )]
+    pub log_level: String,
+    /// Register send_email (every message is still confirmed by the user)
+    #[arg(long, env = "JMAP_MCP_ENABLE_SEND", global = true)]
+    pub enable_send: bool,
+    /// Allow mail servers on private or loopback addresses (disables part of the SSRF protection)
+    #[arg(long, env = "JMAP_MCP_ALLOW_PRIVATE_NETWORKS", global = true)]
+    pub allow_private_networks: bool,
+    /// Development only: accept plain http:// mail servers
+    #[arg(long, env = "JMAP_MCP_DEV_ALLOW_HTTP", global = true, hide = true)]
+    pub dev_allow_http: bool,
+    /// Development only: skip TLS certificate verification of mail servers
+    #[arg(long, env = "JMAP_MCP_DEV_INSECURE_TLS", global = true, hide = true)]
+    pub dev_insecure_tls: bool,
+    /// Development only: comma-separated host=ip overrides for outbound connections
+    #[arg(long, env = "JMAP_MCP_DEV_RESOLVE", global = true, hide = true)]
+    pub dev_resolve: Option<String>,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct ServeArgs {
+    /// HTTP listen address
+    #[arg(long, env = "JMAP_MCP_LISTEN", default_value = "0.0.0.0:8080")]
+    pub listen: String,
+    /// Public base URL of the server (default: derived from X-Forwarded-* headers)
+    #[arg(long, env = "JMAP_MCP_PUBLIC_URL")]
+    pub public_url: Option<String>,
+    /// Serve MCP statelessly: no MCP sessions for clients on protocol versions before 2026-07-28
+    #[arg(long, env = "JMAP_MCP_STATELESS")]
+    pub stateless: bool,
+    #[command(flatten)]
+    pub static_creds: StaticArgs,
+}
+
+/// Static credentials: one JMAP account configured by the operator instead of the OAuth bridge.
+#[derive(Debug, Args, Clone, Default)]
+pub struct StaticArgs {
+    /// JMAP server: an email address (discovered through DNS SRV and /.well-known/jmap) or the JMAP session URL
+    #[arg(long, env = "JMAP_MCP_JMAP_SERVER")]
+    pub jmap_server: Option<String>,
+    /// JMAP user name for HTTP Basic authentication (for Stalwart, the account name or email address)
+    #[arg(long, env = "JMAP_MCP_JMAP_USERNAME")]
+    pub jmap_username: Option<String>,
+    /// JMAP password for HTTP Basic authentication; use an app password
+    #[arg(long, env = "JMAP_MCP_JMAP_PASSWORD", hide_env_values = true)]
+    pub jmap_password: Option<String>,
+    /// JMAP bearer token, instead of a user name and password
+    #[arg(long, env = "JMAP_MCP_JMAP_TOKEN", hide_env_values = true)]
+    pub jmap_token: Option<String>,
+    /// Bearer token MCP clients must present on /mcp in static mode (comma-separated for several)
+    #[arg(long, env = "JMAP_MCP_API_TOKEN", hide_env_values = true)]
+    pub api_token: Option<String>,
+    /// Email address shown for the static account (default: the JMAP user name of the session)
+    #[arg(long, env = "JMAP_MCP_JMAP_EMAIL")]
+    pub jmap_email: Option<String>,
+}
+
+/// How the static account authenticates to the JMAP server.
+#[derive(Debug, Clone)]
+pub enum StaticAuth {
+    Basic { username: String, password: String },
+    Bearer(String),
+}
+
+impl StaticArgs {
+    pub fn enabled(&self) -> bool {
+        self.jmap_server.is_some()
+    }
+
+    pub fn auth(&self) -> anyhow::Result<StaticAuth> {
+        match (&self.jmap_token, &self.jmap_username, &self.jmap_password) {
+            (Some(t), None, None) => Ok(StaticAuth::Bearer(t.clone())),
+            (None, Some(u), Some(p)) => Ok(StaticAuth::Basic {
+                username: u.clone(),
+                password: p.clone(),
+            }),
+            (None, None, None) => {
+                bail!("--jmap-server needs --jmap-username and --jmap-password, or --jmap-token")
+            }
+            _ => bail!("give either --jmap-username with --jmap-password, or --jmap-token"),
+        }
+    }
+
+    pub fn api_tokens(&self) -> Vec<String> {
+        self.api_token
+            .as_deref()
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+impl Global {
+    pub fn data_dir(&self) -> anyhow::Result<PathBuf> {
+        if let Some(d) = &self.data_dir {
+            return Ok(d.clone());
+        }
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .context("no data directory: pass --data-dir")?;
+        Ok(base.join("jmap-mcp"))
+    }
+
+    pub fn net(&self) -> anyhow::Result<netguard::Options> {
+        let mut resolve = HashMap::new();
+        if let Some(r) = &self.dev_resolve {
+            for kv in r.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let (host, ip) = kv
+                    .split_once('=')
+                    .with_context(|| format!("invalid --dev-resolve entry {kv:?}"))?;
+                // Accept the Go form host:port=ip:port too; ports come from the URL.
+                let host = host.rsplit_once(':').map_or(host, |(h, p)| {
+                    if p.parse::<u16>().is_ok() { h } else { host }
+                });
+                let ip = ip
+                    .parse::<std::net::SocketAddr>()
+                    .map(|s| s.ip())
+                    .or_else(|_| ip.parse::<IpAddr>())?;
+                resolve.insert(host.to_ascii_lowercase(), ip);
+            }
+        }
+        Ok(netguard::Options {
+            allow_private: self.allow_private_networks,
+            allow_http: self.dev_allow_http,
+            insecure_tls: self.dev_insecure_tls,
+            resolve,
+        })
+    }
+}

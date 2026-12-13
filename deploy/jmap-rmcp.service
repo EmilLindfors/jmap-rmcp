@@ -1,0 +1,31 @@
+[Unit]
+Description=jmap-rmcp MCP server for JMAP mail
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Settings: JMAP_MCP_* variables (see deploy/.env.example).
+EnvironmentFile=/etc/jmap-rmcp.env
+Environment=JMAP_MCP_DATA_DIR=/var/lib/jmap-rmcp
+Environment=JMAP_MCP_LISTEN=127.0.0.1:8080
+ExecStart=/usr/local/bin/jmap-rmcp serve
+DynamicUser=yes
+StateDirectory=jmap-rmcp
+StateDirectoryMode=0700
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

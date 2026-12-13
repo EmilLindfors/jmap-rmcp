@@ -1,0 +1,220 @@
+# jmap-rmcp
+
+An MCP server that gives AI assistants (Claude, and any other MCP client) access to a JMAP
+mailbox. It is built for [Stalwart](https://stalw.art) and works with any JMAP server (RFC 8620/8621).
+It serves MCP over **Streamable HTTP**, so assistants can reach it remotely, or over stdio.
+
+This is a Rust port of [kOlapsis/jmap-mcp](https://github.com/kOlapsis/jmap-mcp) built on the
+official Rust SDK ([rmcp](https://github.com/modelcontextprotocol/rust-sdk)). It keeps the
+upstream tool set, its OAuth bridge and its `JMAP_MCP_*` settings, and adds a static-credentials mode.
+
+## Two ways to run it
+
+| Mode | Who signs in | When to use it |
+|---|---|---|
+| **OAuth bridge** (default) | Each user signs in with their own mail account on the mail server's login page. | A server for several people, or for clients like claude.ai that expect OAuth. No mail password ever reaches the bridge or the assistant. |
+| **Static credentials** | You configure one mailbox (a Stalwart app password or a JMAP token). MCP clients present a bearer token you choose. | A personal server for your own mailbox. The simplest setup. |
+
+Both modes serve MCP at `https://<your host>/mcp`.
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `list_accounts` | Connected accounts; choose the default |
+| `list_mailboxes` | Folders with paths, roles and counts |
+| `search_emails` | Search by text, sender, recipient, subject, folder, dates, flags, attachments |
+| `get_email`, `get_thread` | Full message or conversation, HTML converted to text |
+| `get_attachment` | Text inline, images as images, larger files as a short-lived signed link |
+| `update_emails` | Mark read/unread, flag/unflag |
+| `move_emails`, `create_folder` | Organize mail |
+| `delete_emails` | Move to trash, or delete permanently after confirmation |
+| `create_draft` | New message, reply or reply-all, with attachments |
+| `send_email` | Only with `--enable-send`. Every message is confirmed by the user first |
+| `list_identities` | Sender identities (needs JMAP submission) |
+| `vacation_response` | Read or change the automatic reply (confirmed) |
+| `sieve_scripts` | List, read, validate, save, activate and delete Sieve filters (changes are confirmed) |
+
+The server only lists the tools the mail server supports. Sending, permanent deletion and
+automatic-reply or filter changes always ask the user first:
+
+- with MCP elicitation, for clients that support it;
+- with multi-round-trip requests (`input_required`) for clients on protocol `2026-07-28`;
+- otherwise, the tool asks the assistant to show the user what will happen and call again with `confirm: true`.
+
+Email content is labelled as untrusted data in the tool descriptions, to blunt prompt injection.
+
+## Quick start: static credentials with Stalwart
+
+1. In Stalwart's web interface, create an **app password** for your account (or use the account password while testing).
+2. Run the server:
+
+   ```sh
+   docker build -t jmap-rmcp .
+   docker run -d --name jmap-rmcp -p 8080:8080 -v jmap-rmcp-data:/data \
+     -e JMAP_MCP_JMAP_SERVER=you@example.com \
+     -e JMAP_MCP_JMAP_USERNAME=you@example.com \
+     -e JMAP_MCP_JMAP_PASSWORD='the-app-password' \
+     -e JMAP_MCP_API_TOKEN="$(openssl rand -base64 32)" \
+     jmap-rmcp serve
+   ```
+
+   `JMAP_MCP_JMAP_SERVER` can be your email address, which is resolved with DNS SRV
+   `_jmap._tcp` and then `https://<domain>/.well-known/jmap`. It can also be the session URL,
+   for example `https://mail.example.com/jmap/session`. Use `JMAP_MCP_JMAP_TOKEN` instead of a
+   user name and password if you have a JMAP bearer token.
+3. Put it behind HTTPS (see [Deployment](#deployment)) and connect your assistant with the API token.
+
+If Stalwart runs on the same host or a private network, add `JMAP_MCP_ALLOW_PRIVATE_NETWORKS=true`.
+
+## Quick start: OAuth bridge with Stalwart
+
+```sh
+docker run -d --name jmap-rmcp -p 8080:8080 -v jmap-rmcp-data:/data \
+  -e JMAP_MCP_PUBLIC_URL=https://mcp.example.com \
+  jmap-rmcp serve
+```
+
+What happens when an assistant connects:
+
+1. The assistant finds the bridge's OAuth metadata and registers itself, using dynamic client
+   registration or a Client ID Metadata Document.
+2. The user enters their email address on the bridge's page.
+3. The bridge discovers the user's JMAP server and its OAuth authorization server.
+4. The bridge registers itself there, then sends the user to the mail server's login page.
+5. The bridge keeps the mail-server tokens, encrypted in SQLite, and gives the assistant its own
+   short-lived tokens, which only work for `/mcp`.
+
+Stalwart supports all of this out of the box: discovery, OAuth with PKCE and dynamic client
+registration. This was tested against Stalwart 1.2.
+
+Requirements:
+
+- The JMAP server and its authorization server must be under the same registrable domain, for
+  example `mail.example.com` and `example.com`.
+- Users' domains must publish JMAP discovery: an SRV record `_jmap._tcp.<domain>` or
+  `https://<domain>/.well-known/jmap`.
+
+If a mail server refuses dynamic client registration, declare a client on it with the redirect
+URI `https://mcp.example.com/callback`. Then enter that client at `https://mcp.example.com/admin`.
+The user name is anything; the password is printed by `jmap-rmcp admin-token`, or by
+`docker exec jmap-rmcp jmap-rmcp admin-token`.
+
+## Connecting assistants
+
+**claude.ai / Claude Desktop (custom connector):**
+
+1. Go to Settings → Connectors → Add custom connector.
+2. Enter `https://mcp.example.com/mcp`.
+3. In OAuth mode, you are sent to the sign-in page.
+
+**Claude Code:**
+
+```sh
+# OAuth bridge
+claude mcp add --transport http mail https://mcp.example.com/mcp
+# Static credentials
+claude mcp add --transport http mail https://mcp.example.com/mcp \
+  --header "Authorization: Bearer $JMAP_MCP_API_TOKEN"
+```
+
+**Any MCP client over stdio** (static credentials, no HTTP server):
+
+```json
+{
+  "mcpServers": {
+    "mail": {
+      "command": "jmap-rmcp",
+      "args": ["stdio"],
+      "env": {
+        "JMAP_MCP_JMAP_SERVER": "you@example.com",
+        "JMAP_MCP_JMAP_USERNAME": "you@example.com",
+        "JMAP_MCP_JMAP_PASSWORD": "the-app-password"
+      }
+    }
+  }
+}
+```
+
+In stdio mode, large attachments are saved to a private temporary file instead of a link.
+
+## Deployment
+
+The server must sit behind HTTPS for remote clients. [`deploy/`](deploy) contains:
+
+- `docker-compose.yml` + `Caddyfile`: the server behind Caddy with automatic certificates.
+  Copy `.env.example` to `.env`, set `MCP_DOMAIN`, then run `docker compose up -d`.
+- `jmap-rmcp.service`: a hardened systemd unit, for running the binary behind your own reverse proxy.
+
+Without `--public-url`, the public address is derived from `X-Forwarded-Proto`,
+`X-Forwarded-Host` and `X-Forwarded-Prefix`. Set it explicitly when you can.
+
+Responses are streamed (SSE): disable response buffering in the reverse proxy. For example,
+nginx needs `proxy_buffering off;`.
+
+Build from source with Rust 1.89 or later: `cargo build --release`.
+
+## Configuration
+
+Every flag has an environment variable.
+
+| Variable | Flag | Description |
+|---|---|---|
+| `JMAP_MCP_LISTEN` | `--listen` | Listen address (default `0.0.0.0:8080`) |
+| `JMAP_MCP_PUBLIC_URL` | `--public-url` | Public base URL, e.g. `https://mcp.example.com` |
+| `JMAP_MCP_DATA_DIR` | `--data-dir` | Master key and database (default `~/.config/jmap-mcp`; `/data` in Docker) |
+| `JMAP_MCP_ENABLE_SEND` | `--enable-send` | Offer `send_email` |
+| `JMAP_MCP_STATELESS` | `--stateless` | No MCP sessions for pre-2026-07-28 clients (for load-balanced replicas) |
+| `JMAP_MCP_ALLOW_PRIVATE_NETWORKS` | `--allow-private-networks` | Allow mail servers on private/loopback addresses |
+| `JMAP_MCP_LOG_LEVEL` | `--log-level` | `info` by default; also takes a tracing filter |
+| `JMAP_MCP_JMAP_SERVER` | `--jmap-server` | Static mode: email address or session URL |
+| `JMAP_MCP_JMAP_USERNAME` / `JMAP_MCP_JMAP_PASSWORD` | | Static mode: Basic authentication (use an app password) |
+| `JMAP_MCP_JMAP_TOKEN` | `--jmap-token` | Static mode: bearer token instead |
+| `JMAP_MCP_JMAP_EMAIL` | `--jmap-email` | Static mode: address shown for the account |
+| `JMAP_MCP_API_TOKEN` | `--api-token` | Static mode: bearer token(s) for MCP clients, comma-separated, at least 16 characters each |
+
+Commands: `serve`, `stdio`, `admin-token`, `healthcheck`.
+
+## Security
+
+- **OAuth bridge:** OAuth 2.1 with PKCE S256 only, RFC 8707 resource indicators and RFC 9207 `iss`.
+  It also uses exact redirect matching, with any port allowed on loopback, and single-use codes:
+  replaying a code revokes the tokens it issued. Refresh tokens rotate, and reuse revokes the family.
+  Only hashes of tokens are stored.
+- **Mail-server leg:** ID tokens are checked for nonce, issuer and audience. A sign-in cookie binds
+  the callback to the browser that started it.
+- **Stored secrets:** mail-server tokens are encrypted with AES-256-GCM, using keys derived from
+  `master.key` (mode 0600). Back up the data directory, and keep it private.
+- **SSRF protection:** outbound requests refuse private, loopback and link-local addresses unless
+  `--allow-private-networks` is set. This applies to every DNS answer and every redirect.
+- **Attachment links:** HMAC-signed, valid for 15 minutes, and served as downloads with a sandboxing CSP.
+- **Rate limits and form protection:** the OAuth endpoints are rate limited, and the HTML forms
+  refuse cross-origin posts.
+
+## Development
+
+```sh
+cargo test                 # unit tests
+scripts/e2e/run.sh         # end to end against a disposable Stalwart in Docker
+```
+
+The end-to-end script needs Docker and Python 3, and publishes Stalwart on `127.0.0.1:443`.
+It runs the following against both modes:
+
+- every tool;
+- classic elicitation;
+- the 2026-07-28 `input_required` flow;
+- the complete OAuth flow through Stalwart's login.
+
+Differences from the Go original:
+
+- static-credentials mode and stdio with an app password;
+- no local OAuth device flow, OS keyring or `connect_account` tool;
+- when a domain's metadata names another issuer on the same site, as Stalwart does on the bare
+  domain, the bridge follows it and verifies that issuer's own metadata.
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE). This project is a derivative work of
+[kOlapsis/jmap-mcp](https://github.com/kOlapsis/jmap-mcp) (Apache-2.0): its Go code was
+translated to Rust and modified as described above, and the database migrations are copied unchanged.

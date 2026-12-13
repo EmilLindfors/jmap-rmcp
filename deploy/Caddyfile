@@ -1,0 +1,7 @@
+{$MCP_DOMAIN} {
+	encode gzip
+	reverse_proxy jmap-rmcp:8080 {
+		# MCP responses stream (SSE): never buffer.
+		flush_interval -1
+	}
+}

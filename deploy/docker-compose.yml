@@ -1,0 +1,31 @@
+# jmap-rmcp behind Caddy (automatic HTTPS). Set MCP_DOMAIN and copy .env.example to .env.
+services:
+  jmap-rmcp:
+    build: ..
+    image: jmap-rmcp:latest
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      JMAP_MCP_PUBLIC_URL: https://${MCP_DOMAIN}
+    volumes:
+      - jmap-rmcp-data:/data
+    expose:
+      - "8080"
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      MCP_DOMAIN: ${MCP_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    depends_on:
+      - jmap-rmcp
+
+volumes:
+  jmap-rmcp-data:
+  caddy-data:
