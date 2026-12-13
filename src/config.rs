@@ -45,6 +45,25 @@ pub struct Global {
     /// Data directory holding the master key and the database
     #[arg(long, env = "JMAP_MCP_DATA_DIR", global = true)]
     pub data_dir: Option<PathBuf>,
+    /// PostgreSQL connection URL, e.g. postgres://user:password@host/db (default: SQLite in the data directory)
+    #[arg(
+        long,
+        env = "JMAP_MCP_DATABASE_URL",
+        global = true,
+        hide_env_values = true
+    )]
+    pub database_url: Option<String>,
+    /// Extra CA certificate (PEM) to verify the PostgreSQL server's TLS certificate
+    #[arg(long, env = "JMAP_MCP_DATABASE_CA_FILE", global = true)]
+    pub database_ca_file: Option<PathBuf>,
+    /// Master key (32 bytes, base64 or hex) instead of master.key in the data directory
+    #[arg(
+        long,
+        env = "JMAP_MCP_MASTER_KEY",
+        global = true,
+        hide_env_values = true
+    )]
+    pub master_key: Option<String>,
     /// Log level: trace, debug, info, warn or error (or a tracing filter)
     #[arg(
         long,
@@ -156,6 +175,37 @@ impl Global {
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             .context("no data directory: pass --data-dir")?;
         Ok(base.join("jmap-mcp"))
+    }
+
+    /// Whether a PostgreSQL database is configured.
+    pub fn uses_postgres(&self) -> bool {
+        self.database_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+    }
+
+    /// The database: PostgreSQL when configured, otherwise SQLite in the data directory.
+    pub fn db_target(&self) -> anyhow::Result<crate::db::Target> {
+        Ok(match self.database_url.as_deref().map(str::trim) {
+            Some(url) if !url.is_empty() => crate::db::Target::Postgres {
+                url: url.to_string(),
+                ca_file: self.database_ca_file.clone(),
+            },
+            _ => crate::db::Target::Sqlite(self.data_dir()?),
+        })
+    }
+
+    /// The master key, from the configuration or else master.key in the data directory (created
+    /// on first start), and where it came from.
+    pub fn master(&self) -> anyhow::Result<([u8; 32], String)> {
+        if let Some(k) = self.master_key.as_deref().filter(|k| !k.trim().is_empty()) {
+            return Ok((
+                crate::store::parse_master_key(k)?,
+                "JMAP_MCP_MASTER_KEY".into(),
+            ));
+        }
+        let (k, path) = crate::store::master_key(&self.data_dir()?)?;
+        Ok((k, path.display().to_string()))
     }
 
     pub fn net(&self) -> anyhow::Result<netguard::Options> {

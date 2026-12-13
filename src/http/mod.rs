@@ -346,7 +346,7 @@ async fn mcp_auth(State(app): State<Arc<App>>, mut req: Request, next: Next) -> 
             store::LOCAL_USER.to_string()
         }
         Auth::OAuth { store, .. } => {
-            let g = match store.token(token, store::ACCESS_TOKEN) {
+            let g = match store.token(token, store::ACCESS_TOKEN).await {
                 Ok(g) => g,
                 Err(_) => return unauthorized(&app, &headers, Some("invalid_token")),
             };
@@ -535,7 +535,7 @@ pub async fn serve(
             loop {
                 tokio::select! {
                     _ = ct.cancelled() => return,
-                    _ = t.tick() => if let Err(e) = store.purge() { tracing::warn!("purging expired records: {e:#}") },
+                    _ = t.tick() => if let Err(e) = store.purge().await { tracing::warn!("purging expired records: {e:#}") },
                 }
             }
         });

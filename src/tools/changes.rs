@@ -135,9 +135,14 @@ impl Checkpoints {
         self.db.is_some()
     }
 
-    fn load(&self, user: &str, account: &str, name: &str) -> anyhow::Result<Option<Checkpoint>> {
+    async fn load(
+        &self,
+        user: &str,
+        account: &str,
+        name: &str,
+    ) -> anyhow::Result<Option<Checkpoint>> {
         let data = match &self.db {
-            Some(db) => db.checkpoint(user, account, name)?,
+            Some(db) => db.checkpoint(user, account, name).await?,
             None => self
                 .mem
                 .lock()
@@ -151,10 +156,16 @@ impl Checkpoints {
         })
     }
 
-    fn save(&self, user: &str, account: &str, name: &str, cp: &Checkpoint) -> anyhow::Result<()> {
+    async fn save(
+        &self,
+        user: &str,
+        account: &str,
+        name: &str,
+        cp: &Checkpoint,
+    ) -> anyhow::Result<()> {
         let data = serde_json::to_string(cp)?;
         match &self.db {
-            Some(db) => db.save_checkpoint(user, account, name, &data),
+            Some(db) => db.save_checkpoint(user, account, name, &data).await,
             None => {
                 self.mem
                     .lock()
@@ -554,7 +565,7 @@ impl MailServer {
             None => (vec![], None),
         };
 
-        let existing = store.load(&user, &acct.email, &name)?;
+        let existing = store.load(&user, &acct.email, &name).await?;
         let first = existing.is_none();
         let mut cp = existing.unwrap_or_else(|| Checkpoint {
             since: now - FIRST_CHECK_HOURS * 3600,
@@ -750,7 +761,7 @@ impl MailServer {
         if !notes.is_empty() {
             res["notes"] = notes.into();
         }
-        store.save(&user, &acct.email, &name, &cp)?;
+        store.save(&user, &acct.email, &name, &cp).await?;
         json(&res)
     }
 
@@ -929,12 +940,15 @@ impl MailServer {
         let acct = self.account(d, input.account.as_deref()).await?;
         let user = d.user.user_id.clone();
         let store = &self.inner.checkpoints;
-        let mut cp = store.load(&user, &acct.email, &name)?.ok_or_else(|| {
-            Stop::msg(format!(
-                "there is no checkpoint {name:?} for {}: call whats_new first",
-                acct.email
-            ))
-        })?;
+        let mut cp = store
+            .load(&user, &acct.email, &name)
+            .await?
+            .ok_or_else(|| {
+                Stop::msg(format!(
+                    "there is no checkpoint {name:?} for {}: call whats_new first",
+                    acct.email
+                ))
+            })?;
         let token = input.token.trim();
         let Some(p) = cp.pending.take().filter(|p| p.token == token) else {
             return Err(Stop::msg(
@@ -943,7 +957,7 @@ impl MailServer {
         };
         let count: usize = p.kinds.iter().map(|k| k.ids.len()).sum();
         cp.apply(p);
-        store.save(&user, &acct.email, &name, &cp)?;
+        store.save(&user, &acct.email, &name, &cp).await?;
         json(&json!({"account": acct.email, "checkpoint": name, "handled": count}))
     }
 }
@@ -1057,17 +1071,17 @@ mod tests {
         assert_eq!(iso(1796083200), "2026-12-01T00:00:00Z");
     }
 
-    #[test]
-    fn checkpoint_round_trip() {
+    #[tokio::test]
+    async fn checkpoint_round_trip() {
         let c = Checkpoints::new(None);
-        assert!(c.load("u", "A@x", "n").unwrap().is_none());
+        assert!(c.load("u", "A@x", "n").await.unwrap().is_none());
         let cp = Checkpoint {
             since: 5,
             seen: vec!["x".into()],
             ..Default::default()
         };
-        c.save("u", "A@x", "n", &cp).unwrap();
-        let back = c.load("u", "a@x", "n").unwrap().unwrap();
+        c.save("u", "A@x", "n", &cp).await.unwrap();
+        let back = c.load("u", "a@x", "n").await.unwrap().unwrap();
         assert_eq!(back.since, 5);
         assert_eq!(back.seen, ["x"]);
     }

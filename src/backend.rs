@@ -103,24 +103,21 @@ impl OAuthBackend {
         self.clients.lock().unwrap().remove(account_id);
     }
 
-    fn client(&self, a: &store::Account) -> anyhow::Result<Arc<jmap::Client>> {
+    async fn client(&self, a: &store::Account) -> anyhow::Result<Arc<jmap::Client>> {
         if let Some(c) = self.clients.lock().unwrap().get(&a.id) {
             return Ok(c.clone());
         }
-        let h = self.store.host(&a.issuer, HOST_KIND)?;
-        let st = self.store.clone();
-        let id = a.id.clone();
-        let save = Arc::new(move |t: &mailauth::MailToken| {
-            if let Err(e) = st.update_token(&id, t) {
-                tracing::error!("saving refreshed mail token: {e:#}");
-            }
+        let h = self.store.host(&a.issuer, HOST_KIND).await?;
+        let tokens = Arc::new(AccountTokens {
+            store: self.store.clone(),
+            account_id: a.id.clone(),
         });
         let creds = TokenSource::new(
             self.env.clone(),
             h.meta,
             h.registration,
             a.token.clone(),
-            Some(save),
+            Some(tokens),
         );
         let c = Arc::new(jmap::Client::new(
             self.env.http.clone(),
@@ -133,20 +130,46 @@ impl OAuthBackend {
     }
 }
 
+/// The stored token of one account.
+struct AccountTokens {
+    store: Arc<Store>,
+    account_id: String,
+}
+
+impl mailauth::TokenStore for AccountTokens {
+    fn load(&self) -> BoxFuture<'_, Option<mailauth::MailToken>> {
+        Box::pin(async move {
+            match self.store.account_token(&self.account_id).await {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::warn!("reading the stored mail token: {e:#}");
+                    None
+                }
+            }
+        })
+    }
+
+    fn save<'a>(&'a self, t: &'a mailauth::MailToken) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Err(e) = self.store.update_token(&self.account_id, t).await {
+                tracing::error!("saving refreshed mail token: {e:#}");
+            }
+        })
+    }
+}
+
 impl Backend for OAuthBackend {
     fn accounts<'a>(&'a self, user: &'a UserCtx) -> BoxFuture<'a, anyhow::Result<Vec<Account>>> {
         Box::pin(async move {
-            self.store
-                .accounts(&user.user_id)?
-                .iter()
-                .map(|a| {
-                    Ok(Account {
-                        email: a.email.clone(),
-                        client: self.client(a)?,
-                        is_default: a.is_default,
-                    })
-                })
-                .collect()
+            let mut out = Vec::new();
+            for a in self.store.accounts(&user.user_id).await? {
+                out.push(Account {
+                    client: self.client(&a).await?,
+                    email: a.email,
+                    is_default: a.is_default,
+                });
+            }
+            Ok(out)
         })
     }
 
@@ -158,6 +181,7 @@ impl Backend for OAuthBackend {
         Box::pin(async move {
             self.store
                 .set_default(&user.user_id, email)
+                .await
                 .map_err(|_| anyhow!("unknown account {email:?}"))
         })
     }

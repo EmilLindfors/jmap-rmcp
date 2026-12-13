@@ -2,6 +2,7 @@
 
 mod backend;
 mod config;
+mod db;
 mod http;
 mod jmap;
 mod jscal;
@@ -63,7 +64,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Serve(args) => serve(&g, args).await,
         Command::Stdio(args) => stdio(&g, args).await,
         Command::AdminToken => {
-            let (master, _) = store::master_key(&g.data_dir()?)?;
+            let (master, _) = g.master()?;
             println!("{}", http::admin_token(&Keys::new(master)));
             Ok(())
         }
@@ -95,7 +96,6 @@ fn shutdown_token() -> CancellationToken {
 
 async fn serve(g: &Global, args: ServeArgs) -> anyhow::Result<()> {
     let env = Env::new(g.net()?);
-    let dir = g.data_dir()?;
     #[allow(clippy::type_complexity)]
     let (auth, backend, keys, mode, db): (
         http::Auth,
@@ -118,12 +118,13 @@ async fn serve(g: &Global, args: ServeArgs) -> anyhow::Result<()> {
         }
         // A persistent key keeps attachment links and pending confirmations valid across restarts;
         // without a writable data directory, an ephemeral one does.
-        let (keys, db) = match store::master_key(&dir) {
-            Ok((m, _)) => (Keys::new(m), open_store(&dir, m)),
-            Err(e) => {
+        let (keys, db) = match g.master() {
+            Ok((m, _)) => (Keys::new(m), open_store(g, m).await?),
+            Err(e) if !g.uses_postgres() => {
                 tracing::warn!("no persistent key ({e:#}): using an ephemeral one");
                 (Keys::new(rand::random()), None)
             }
+            Err(e) => return Err(e.context("a database needs a master key")),
         };
         let b =
             StaticBackend::connect(&args.static_creds, &env, keys.clone(), LinkMode::Http).await?;
@@ -135,9 +136,15 @@ async fn serve(g: &Global, args: ServeArgs) -> anyhow::Result<()> {
             db,
         )
     } else {
-        let (master, path) = store::master_key(&dir)?;
-        tracing::info!(key = %path.display(), "master key loaded");
-        let st = Arc::new(Store::open(&dir, master).context("opening the database")?);
+        let (master, source) = g.master()?;
+        tracing::info!(key = %source, "master key loaded");
+        let target = g.db_target()?;
+        let st = Arc::new(
+            Store::open(&target, master)
+                .await
+                .with_context(|| format!("opening the database ({})", target.describe()))?,
+        );
+        tracing::info!(database = %target.describe(), "database ready");
         let b = Arc::new(OAuthBackend::new(st.clone(), env.clone()));
         (
             http::Auth::OAuth {
@@ -182,8 +189,9 @@ async fn stdio(g: &Global, args: StaticArgs) -> anyhow::Result<()> {
     let b =
         Arc::new(StaticBackend::connect(&args, &env, keys.clone(), LinkMode::TempFile(dir)).await?);
     // Checkpoints of whats_new outlive the process when the data directory is usable.
-    let db = match g.data_dir().and_then(|d| Ok((store::master_key(&d)?, d))) {
-        Ok(((m, _), d)) => open_store(&d, m),
+    let db = match g.master() {
+        Ok((m, _)) => open_store(g, m).await?,
+        Err(e) if g.uses_postgres() => return Err(e.context("a database needs a master key")),
         Err(e) => {
             tracing::warn!("no data directory ({e:#}): whats_new checkpoints are kept in memory");
             None
@@ -205,15 +213,24 @@ async fn stdio(g: &Global, args: StaticArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Opens the database for whats_new checkpoints, or explains why they stay in memory.
-fn open_store(dir: &std::path::Path, master: [u8; 32]) -> Option<Arc<Store>> {
-    match Store::open(dir, master) {
-        Ok(s) => Some(Arc::new(s)),
+/// Opens the database for whats_new checkpoints in static and stdio modes. A configured
+/// PostgreSQL database must open; without one, a failing SQLite file only means the checkpoints
+/// stay in memory.
+async fn open_store(g: &Global, master: [u8; 32]) -> anyhow::Result<Option<Arc<Store>>> {
+    let target = g.db_target()?;
+    match Store::open(&target, master).await {
+        Ok(s) => {
+            tracing::info!(database = %target.describe(), "database ready");
+            Ok(Some(Arc::new(s)))
+        }
+        Err(e) if g.uses_postgres() => {
+            Err(e.context(format!("opening the database ({})", target.describe())))
+        }
         Err(e) => {
             tracing::warn!(
                 "cannot open the database ({e:#}): whats_new checkpoints are kept in memory"
             );
-            None
+            Ok(None)
         }
     }
 }

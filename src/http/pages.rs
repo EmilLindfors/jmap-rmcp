@@ -191,14 +191,17 @@ pub async fn admin(
             ..Default::default()
         };
         let saved = match app.env.static_client(get("server").trim(), &mut reg).await {
-            Ok(meta) => st.save_host(
-                &meta.issuer.clone(),
-                HOST_KIND,
-                &Host {
-                    meta,
-                    registration: reg,
-                },
-            ),
+            Ok(meta) => {
+                st.save_host(
+                    &meta.issuer.clone(),
+                    HOST_KIND,
+                    &Host {
+                        meta,
+                        registration: reg,
+                    },
+                )
+                .await
+            }
             Err(e) => Err(e),
         };
         match saved {
@@ -209,7 +212,7 @@ pub async fn admin(
             }
         }
     }
-    let hosts = st.static_hosts(HOST_KIND).unwrap_or_default();
+    let hosts = st.static_hosts(HOST_KIND).await.unwrap_or_default();
     let configured = if hosts.is_empty() {
         String::new()
     } else {

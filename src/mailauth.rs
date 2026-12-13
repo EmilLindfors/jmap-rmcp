@@ -685,7 +685,13 @@ pub fn id_token_subject(
     Ok(Some(c.sub))
 }
 
-type SaveFn = Arc<dyn Fn(&MailToken) + Send + Sync>;
+/// Where the token of a [`TokenSource`] is kept, shared by every instance of the server.
+pub trait TokenStore: Send + Sync {
+    /// The stored token, which another instance may have refreshed.
+    fn load(&self) -> BoxFuture<'_, Option<MailToken>>;
+    /// Stores a refreshed token.
+    fn save<'a>(&'a self, t: &'a MailToken) -> BoxFuture<'a, ()>;
+}
 
 /// JMAP credentials backed by an OAuth token that refreshes transparently.
 pub struct TokenSource {
@@ -693,7 +699,7 @@ pub struct TokenSource {
     meta: Meta,
     registration: Registration,
     token: tokio::sync::Mutex<MailToken>,
-    save: Option<SaveFn>,
+    store: Option<Arc<dyn TokenStore>>,
 }
 
 impl TokenSource {
@@ -702,19 +708,26 @@ impl TokenSource {
         meta: Meta,
         registration: Registration,
         token: MailToken,
-        save: Option<SaveFn>,
+        store: Option<Arc<dyn TokenStore>>,
     ) -> Self {
         Self {
             env,
             meta,
             registration,
             token: tokio::sync::Mutex::new(token),
-            save,
+            store,
         }
     }
 
     async fn current(&self) -> anyhow::Result<String> {
         let mut tok = self.token.lock().await;
+        if tok.expired()
+            && let Some(store) = &self.store
+            && let Some(fresh) = store.load().await
+        {
+            // Another instance may have refreshed it (and the refresh token with it).
+            *tok = fresh;
+        }
         if tok.expired() {
             let Some(rt) = tok.refresh_token.clone() else {
                 return Err(anyhow!(JmapError::Unauthorized).context("the mail token expired"));
@@ -725,8 +738,8 @@ impl TokenSource {
                 .await
                 .map_err(|e| anyhow!(JmapError::Unauthorized).context(format!("{e:#}")))?;
             *tok = resp.token(Some(&rt));
-            if let Some(save) = &self.save {
-                save(&tok);
+            if let Some(store) = &self.store {
+                store.save(&tok).await;
             }
         }
         Ok(tok.access_token.clone())

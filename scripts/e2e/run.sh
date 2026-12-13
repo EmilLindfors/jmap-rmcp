@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
-# End-to-end tests against a disposable Stalwart in Docker (publishes 127.0.0.1:443).
+# End-to-end tests against a disposable Stalwart in Docker (publishes 127.0.0.1:443) and a
+# disposable PostgreSQL for the OAuth bridge (127.0.0.1:55432). The static server uses SQLite.
 # Usage: scripts/e2e/run.sh   (from the repository root)
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 work=$(mktemp -d)
-trap 'kill $(jobs -p) 2>/dev/null || true; docker rm -f jmap-rmcp-test >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+trap 'kill $(jobs -p) 2>/dev/null || true; docker rm -f jmap-rmcp-test jmap-rmcp-pg >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+pg_image=${PG_IMAGE:-mirror.gcr.io/library/postgres:17-alpine}
+docker rm -f jmap-rmcp-pg >/dev/null 2>&1 || true
+docker run -d --name jmap-rmcp-pg -e POSTGRES_USER=mcp -e POSTGRES_PASSWORD=mcppw -e POSTGRES_DB=mcp \
+  -p 127.0.0.1:55432:5432 "$pg_image" >/dev/null
 
 cargo build --manifest-path "$root/Cargo.toml"
 bin="$root/target/debug/jmap-rmcp"
@@ -16,11 +21,23 @@ dev=(--allow-private-networks --dev-insecure-tls --dev-resolve "mail.example.tes
 JMAP_MCP_DATA_DIR="$work/static" "$bin" serve --listen 127.0.0.1:8090 "${dev[@]}" \
   --jmap-server alice@example.test --jmap-username alice@example.test --jmap-password "$pw" \
   --api-token test-token-0123456789abcdef > "$work/static.log" 2>&1 &
-JMAP_MCP_DATA_DIR="$work/oauth" "$bin" serve --listen 127.0.0.1:8091 --public-url http://127.0.0.1:8091 "${dev[@]}" \
-  > "$work/oauth.log" 2>&1 &
-for p in 8090 8091; do
+for _ in $(seq 60); do docker exec jmap-rmcp-pg pg_isready -U mcp -d mcp -h 127.0.0.1 >/dev/null 2>&1 && break; sleep 0.5; done
+export JMAP_MCP_DATABASE_URL="postgres://mcp:mcppw@127.0.0.1:55432/mcp?sslmode=disable"
+key=$(openssl rand -base64 32)
+# Two bridge instances sharing the database and the key, as behind a load balancer.
+for p in 8091 8092; do
+  JMAP_MCP_MASTER_KEY="$key" JMAP_MCP_DATA_DIR="$work/oauth$p" "$bin" serve --listen 127.0.0.1:$p \
+    --public-url http://127.0.0.1:8091 "${dev[@]}" > "$work/oauth$p.log" 2>&1 &
+done
+for p in 8090 8091 8092; do
   for _ in $(seq 50); do curl -sf --noproxy '*' "http://127.0.0.1:$p/healthz" >/dev/null && break; sleep 0.2; done
 done
+# An instance with another master key must refuse the database.
+if JMAP_MCP_MASTER_KEY=$(openssl rand -base64 32) "$bin" serve --listen 127.0.0.1:8093 > "$work/wrongkey.log" 2>&1; then
+  echo "an instance with another master key started"; exit 1
+fi
+grep -q "master key is not the one" "$work/wrongkey.log"
+unset JMAP_MCP_DATABASE_URL
 
 cd "$work"
 cp "$here/mcp.py" .

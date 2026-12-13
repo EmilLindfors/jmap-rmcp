@@ -69,6 +69,13 @@ m = Mcp("http://127.0.0.1:8091/mcp", t["access_token"])
 m.init()
 print("list_accounts:", text(m.call("list_accounts")))
 print("search:", text(m.call("search_emails", {"limit": 2}))[:300])
+# a second instance sharing the database accepts the token
+m2 = Mcp("http://127.0.0.1:8092/mcp", t["access_token"])
+m2.init()
+r = m2.call("list_accounts")
+print("second instance:", text(r)[:200])
+assert not r.get("isError") and "alice@example.test" in text(r), r
+
 # the calendars and contacts scopes were granted too
 r = m.call("list_calendars")
 print("calendars:", text(r)[:200])

@@ -1,4 +1,4 @@
-//! Bridge state in SQLite, with secrets encrypted by AES-256-GCM.
+//! Bridge state in SQLite or PostgreSQL ([`crate::db`]), with secrets encrypted by AES-256-GCM.
 //!
 //! A 32-byte master key (in the data directory) derives every other key with HKDF-SHA256:
 //! the database encryption key, the token hashing key, the attachment URL key and so on.
@@ -8,7 +8,6 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::Mutex,
     time::Duration,
 };
 
@@ -20,17 +19,13 @@ use anyhow::{Context, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
-use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::Sha256;
 
-use crate::mailauth::{MailToken, Meta, Registration};
-
-const MIGRATIONS: &[&str] = &[
-    include_str!("../migrations/001_init.sql"),
-    include_str!("../migrations/002_code_family.sql"),
-    include_str!("../migrations/003_checkpoints.sql"),
-];
+use crate::{
+    db::{Db, Row, Target, params},
+    mailauth::{MailToken, Meta, Registration},
+};
 
 /// Errors callers act upon.
 #[derive(Debug, thiserror::Error)]
@@ -118,6 +113,20 @@ pub fn master_key(dir: &Path) -> anyhow::Result<([u8; 32], PathBuf)> {
     }
 }
 
+/// Parses a master key given in configuration: 32 bytes as base64 (standard or URL-safe) or hex.
+pub fn parse_master_key(s: &str) -> anyhow::Result<[u8; 32]> {
+    let s = s.trim();
+    let bytes = STANDARD
+        .decode(s)
+        .or_else(|_| URL_SAFE_NO_PAD.decode(s.trim_end_matches('=')))
+        .ok()
+        .filter(|b| b.len() == 32)
+        .or_else(|| hex::decode(s).ok().filter(|b| b.len() == 32));
+    bytes
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| anyhow!("invalid master key: give 32 bytes as base64 or hex (for example from `openssl rand -base64 32`)"))
+}
+
 /// A URL-safe random string with a prefix.
 pub fn random_token(prefix: &str) -> String {
     let mut b = [0u8; 32];
@@ -135,7 +144,7 @@ fn norm_email(e: &str) -> String {
 
 /// The bridge database.
 pub struct Store {
-    db: Mutex<Connection>,
+    db: Db,
     aead: Aes256Gcm,
     pub keys: Keys,
 }
@@ -198,43 +207,38 @@ const USED_REFRESH: &str = "refresh_used";
 pub const LOCAL_USER: &str = "local";
 
 impl Store {
-    /// Opens (creating and migrating) the database in dir.
-    pub fn open(dir: &Path, master: [u8; 32]) -> anyhow::Result<Self> {
-        fs::create_dir_all(dir)?;
-        let path = dir.join("jmap-mcp.db");
-        let conn =
-            Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-        }
-        conn.busy_timeout(Duration::from_secs(5))?;
-        conn.pragma_update(None, "foreign_keys", true)?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+    /// Opens (creating and migrating) the database and checks that it was set up with the same
+    /// master key.
+    pub async fn open(target: &Target, master: [u8; 32]) -> anyhow::Result<Self> {
+        let db = Db::open(target).await?;
         let keys = Keys::new(master);
         let aead = Aes256Gcm::new_from_slice(&keys.key("db-encryption")).expect("32-byte key");
-        let s = Self {
-            db: Mutex::new(conn),
-            aead,
-            keys,
-        };
-        s.migrate()?;
+        let s = Self { db, aead, keys };
+        s.check_key().await?;
         Ok(s)
     }
 
-    fn migrate(&self) -> anyhow::Result<()> {
-        let mut db = self.db.lock().unwrap();
-        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        for (i, m) in MIGRATIONS.iter().enumerate() {
-            if (i as i64) < version {
-                continue;
-            }
-            let tx = db.transaction()?;
-            tx.execute_batch(m)
-                .with_context(|| format!("migration {}", i + 1))?;
-            tx.pragma_update(None, "user_version", (i + 1) as i64)?;
-            tx.commit()?;
+    /// Every instance sharing a database must use the same master key: tokens sealed with
+    /// another key could not be read.
+    async fn check_key(&self) -> anyhow::Result<()> {
+        let check = self.keys.sign("key-check", b"jmap-mcp");
+        self.db
+            .exec(
+                "INSERT INTO settings (name, value) VALUES ('key_check', $1) ON CONFLICT (name) DO NOTHING",
+                params![&check],
+            )
+            .await?;
+        let stored = self
+            .db
+            .opt("SELECT value FROM settings WHERE name = 'key_check'", &[])
+            .await?
+            .context("db: key check missing")?
+            .text(0)?;
+        if stored != check {
+            bail!(
+                "the master key is not the one this database was set up with: give every instance the same key \
+                 (JMAP_MCP_MASTER_KEY, or master.key in the data directory)"
+            );
         }
         Ok(())
     }
@@ -286,49 +290,49 @@ impl Store {
     }
 
     /// The saved state (JSON) of a whats_new checkpoint.
-    pub fn checkpoint(
+    pub async fn checkpoint(
         &self,
         user_id: &str,
         account: &str,
         name: &str,
     ) -> anyhow::Result<Option<String>> {
-        let db = self.db.lock().unwrap();
-        Ok(db
-            .query_row(
-                "SELECT data FROM checkpoints WHERE user_id = ?1 AND account = ?2 AND name = ?3",
+        self.db
+            .opt(
+                "SELECT data FROM checkpoints WHERE user_id = $1 AND account = $2 AND name = $3",
                 params![user_id, norm_email(account), name],
-                |r| r.get(0),
             )
-            .optional()?)
+            .await?
+            .map(|r| r.text(0))
+            .transpose()
     }
 
     /// Saves the state of a whats_new checkpoint.
-    pub fn save_checkpoint(
+    pub async fn save_checkpoint(
         &self,
         user_id: &str,
         account: &str,
         name: &str,
         data: &str,
     ) -> anyhow::Result<()> {
-        let db = self.db.lock().unwrap();
-        db.execute(
-            "INSERT INTO checkpoints (user_id, account, name, data, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (user_id, account, name) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
-            params![user_id, norm_email(account), name, data, now()],
-        )?;
+        self.db
+            .exec(
+                "INSERT INTO checkpoints (user_id, account, name, data, updated_at) VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (user_id, account, name) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
+                params![user_id, norm_email(account), name, data, now()],
+            )
+            .await?;
         Ok(())
     }
 
     /// Deletes expired codes, requests and tokens.
-    pub fn purge(&self) -> anyhow::Result<()> {
-        let db = self.db.lock().unwrap();
+    pub async fn purge(&self) -> anyhow::Result<()> {
         let t = now();
         for q in [
-            "DELETE FROM auth_requests WHERE expires_at < ?1",
-            "DELETE FROM auth_codes WHERE expires_at < ?1",
-            "DELETE FROM tokens WHERE expires_at < ?1",
+            "DELETE FROM auth_requests WHERE expires_at < $1",
+            "DELETE FROM auth_codes WHERE expires_at < $1",
+            "DELETE FROM tokens WHERE expires_at < $1",
         ] {
-            db.execute(q, [t])?;
+            self.db.exec(q, params![t]).await?;
         }
         Ok(())
     }
@@ -336,28 +340,32 @@ impl Store {
     // ----- users -----
 
     /// Returns the id of the user identified by (issuer, subject), creating it if needed.
-    pub fn upsert_user(&self, issuer: &str, subject: &str) -> anyhow::Result<String> {
+    pub async fn upsert_user(&self, issuer: &str, subject: &str) -> anyhow::Result<String> {
         let id = if issuer.is_empty() && subject == LOCAL_USER {
             LOCAL_USER.to_string()
         } else {
             random_token("u_")
         };
-        let db = self.db.lock().unwrap();
-        db.execute(
-            "INSERT INTO users (id, issuer, subject, created_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (issuer, subject) DO NOTHING",
-            params![id, issuer, subject, now()],
-        )?;
-        Ok(db.query_row(
-            "SELECT id FROM users WHERE issuer = ?1 AND subject = ?2",
-            params![issuer, subject],
-            |r| r.get(0),
-        )?)
+        self.db
+            .exec(
+                "INSERT INTO users (id, issuer, subject, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT (issuer, subject) DO NOTHING",
+                params![id, issuer, subject, now()],
+            )
+            .await?;
+        self.db
+            .opt(
+                "SELECT id FROM users WHERE issuer = $1 AND subject = $2",
+                params![issuer, subject],
+            )
+            .await?
+            .context("db: user missing after insert")?
+            .text(0)
     }
 
-    pub fn user_exists(&self, id: &str) -> bool {
-        let db = self.db.lock().unwrap();
-        db.query_row("SELECT 1 FROM users WHERE id = ?1", [id], |_| Ok(()))
-            .optional()
+    pub async fn user_exists(&self, id: &str) -> bool {
+        self.db
+            .opt("SELECT 1 FROM users WHERE id = $1", params![id])
+            .await
             .ok()
             .flatten()
             .is_some()
@@ -366,368 +374,416 @@ impl Store {
     // ----- hosts -----
 
     /// Returns the stored registration at an authorization server; kind separates redirect URI sets.
-    pub fn host(&self, issuer: &str, kind: &str) -> anyhow::Result<Host> {
-        let row: Option<(String, Vec<u8>)> = {
-            let db = self.db.lock().unwrap();
-            db.query_row(
-                "SELECT metadata, registration FROM hosts WHERE issuer = ?1 AND kind = ?2",
+    pub async fn host(&self, issuer: &str, kind: &str) -> anyhow::Result<Host> {
+        let row = self
+            .db
+            .opt(
+                "SELECT metadata, registration FROM hosts WHERE issuer = $1 AND kind = $2",
                 params![issuer, kind],
-                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .optional()?
-        };
-        let (meta, reg) = row.ok_or(StoreError::NotFound)?;
+            .await?
+            .ok_or(StoreError::NotFound)?;
         Ok(Host {
-            meta: serde_json::from_str(&meta)?,
-            registration: self.unseal(&format!("host:{issuer}:{kind}"), &reg)?,
+            meta: serde_json::from_str(&row.text(0)?)?,
+            registration: self.unseal(&format!("host:{issuer}:{kind}"), &row.blob(1)?)?,
         })
     }
 
-    pub fn save_host(&self, issuer: &str, kind: &str, h: &Host) -> anyhow::Result<()> {
+    pub async fn save_host(&self, issuer: &str, kind: &str, h: &Host) -> anyhow::Result<()> {
         let meta = serde_json::to_string(&h.meta)?;
         let reg = self.seal(&format!("host:{issuer}:{kind}"), &h.registration)?;
-        let db = self.db.lock().unwrap();
-        db.execute(
-            "INSERT INTO hosts (issuer, kind, metadata, registration, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (issuer, kind) DO UPDATE SET metadata = excluded.metadata, registration = excluded.registration, updated_at = excluded.updated_at",
-            params![issuer, kind, meta, reg, now()],
-        )?;
+        self.db
+            .exec(
+                "INSERT INTO hosts (issuer, kind, metadata, registration, updated_at) VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (issuer, kind) DO UPDATE SET metadata = excluded.metadata, registration = excluded.registration, updated_at = excluded.updated_at",
+                params![issuer, kind, meta, reg, now()],
+            )
+            .await?;
         Ok(())
     }
 
     /// Lists the issuers whose registration was entered by the operator.
-    pub fn static_hosts(&self, kind: &str) -> anyhow::Result<Vec<String>> {
-        let issuers: Vec<String> = {
-            let db = self.db.lock().unwrap();
-            let mut st = db.prepare("SELECT issuer FROM hosts WHERE kind = ?1 ORDER BY issuer")?;
-            st.query_map([kind], |r| r.get(0))?
-                .collect::<Result<_, _>>()?
-        };
-        Ok(issuers
-            .into_iter()
-            .filter(|i| self.host(i, kind).is_ok_and(|h| h.registration.is_static))
-            .collect())
+    pub async fn static_hosts(&self, kind: &str) -> anyhow::Result<Vec<String>> {
+        let rows = self
+            .db
+            .query(
+                "SELECT issuer, registration FROM hosts WHERE kind = $1 ORDER BY issuer",
+                params![kind],
+            )
+            .await?;
+        let mut out = Vec::new();
+        for r in rows {
+            let issuer = r.text(0)?;
+            let reg: Option<Registration> = self
+                .unseal(&format!("host:{issuer}:{kind}"), &r.blob(1)?)
+                .ok();
+            if reg.is_some_and(|r| r.is_static) {
+                out.push(issuer);
+            }
+        }
+        Ok(out)
     }
 
     // ----- accounts -----
 
     /// Lists the accounts of a user; accounts whose token cannot be decrypted are skipped.
-    pub fn accounts(&self, user_id: &str) -> anyhow::Result<Vec<Account>> {
-        let rows: Vec<(String, String, String, String, Vec<u8>, bool)> = {
-            let db = self.db.lock().unwrap();
-            let mut st = db.prepare(
-                "SELECT id, email, issuer, session_url, token, is_default FROM accounts WHERE user_id = ?1 ORDER BY created_at",
-            )?;
-            st.query_map([user_id], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            })?
-            .collect::<Result<_, _>>()?
-        };
-        Ok(rows
-            .into_iter()
-            .filter_map(|(id, email, issuer, session_url, tok, is_default)| {
-                let token = self.unseal(&format!("account:{id}"), &tok).ok()?;
-                Some(Account {
-                    id,
-                    user_id: user_id.to_string(),
-                    email,
-                    issuer,
-                    session_url,
-                    token,
-                    is_default,
-                })
-            })
-            .collect())
+    pub async fn accounts(&self, user_id: &str) -> anyhow::Result<Vec<Account>> {
+        let rows = self
+            .db
+            .query(
+                "SELECT id, email, issuer, session_url, token, is_default FROM accounts WHERE user_id = $1 ORDER BY created_at, email",
+                params![user_id],
+            )
+            .await?;
+        let mut out = Vec::new();
+        for r in rows {
+            let id = r.text(0)?;
+            let Ok(token) = self.unseal(&format!("account:{id}"), &r.blob(4)?) else {
+                continue;
+            };
+            out.push(Account {
+                user_id: user_id.to_string(),
+                email: r.text(1)?,
+                issuer: r.text(2)?,
+                session_url: r.text(3)?,
+                token,
+                is_default: r.int(5)? != 0,
+                id,
+            });
+        }
+        Ok(out)
     }
 
     /// Creates or replaces the account (user, email) and returns its id.
-    pub fn save_account(&self, a: &Account) -> anyhow::Result<String> {
+    pub async fn save_account(&self, a: &Account) -> anyhow::Result<String> {
         let email = norm_email(&a.email);
-        let existing: Option<String> = {
-            let db = self.db.lock().unwrap();
-            db.query_row(
-                "SELECT id FROM accounts WHERE user_id = ?1 AND email = ?2",
-                params![a.user_id, email],
-                |r| r.get(0),
+        let existing = self
+            .db
+            .opt(
+                "SELECT id FROM accounts WHERE user_id = $1 AND email = $2",
+                params![&a.user_id, &email],
             )
-            .optional()?
+            .await?;
+        let id = match existing {
+            Some(r) => r.text(0)?,
+            None => random_token("a_"),
         };
-        let id = existing.unwrap_or_else(|| random_token("a_"));
         let tok = self.seal(&format!("account:{id}"), &a.token)?;
-        let db = self.db.lock().unwrap();
-        db.execute(
-            "INSERT INTO accounts (id, user_id, email, issuer, session_url, token, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
-             ON CONFLICT (id) DO UPDATE SET issuer = excluded.issuer, session_url = excluded.session_url, token = excluded.token, updated_at = excluded.updated_at",
-            params![id, a.user_id, email, a.issuer, a.session_url, tok, now()],
-        )?;
+        self.db
+            .exec(
+                "INSERT INTO accounts (id, user_id, email, issuer, session_url, token, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+                 ON CONFLICT (id) DO UPDATE SET issuer = excluded.issuer, session_url = excluded.session_url, token = excluded.token, updated_at = excluded.updated_at",
+                params![&id, &a.user_id, email, &a.issuer, &a.session_url, tok, now()],
+            )
+            .await?;
         Ok(id)
     }
 
+    /// The stored token of an account.
+    pub async fn account_token(&self, account_id: &str) -> anyhow::Result<Option<MailToken>> {
+        match self
+            .db
+            .opt(
+                "SELECT token FROM accounts WHERE id = $1",
+                params![account_id],
+            )
+            .await?
+        {
+            Some(r) => Ok(Some(
+                self.unseal(&format!("account:{account_id}"), &r.blob(0)?)?,
+            )),
+            None => Ok(None),
+        }
+    }
+
     /// Replaces the stored token of an account after a refresh.
-    pub fn update_token(&self, account_id: &str, t: &MailToken) -> anyhow::Result<()> {
+    pub async fn update_token(&self, account_id: &str, t: &MailToken) -> anyhow::Result<()> {
         let tok = self.seal(&format!("account:{account_id}"), t)?;
-        let db = self.db.lock().unwrap();
-        db.execute(
-            "UPDATE accounts SET token = ?1, updated_at = ?2 WHERE id = ?3",
-            params![tok, now(), account_id],
-        )?;
+        self.db
+            .exec(
+                "UPDATE accounts SET token = $1, updated_at = $2 WHERE id = $3",
+                params![tok, now(), account_id],
+            )
+            .await?;
         Ok(())
     }
 
-    /// Marks one account of the user as the default.
-    pub fn set_default(&self, user_id: &str, email: &str) -> anyhow::Result<()> {
-        let email = norm_email(email);
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction()?;
-        let n = tx.execute(
-            "UPDATE accounts SET is_default = 1 WHERE user_id = ?1 AND email = ?2",
-            params![user_id, email],
-        )?;
+    /// Marks one account of the user as the default (one statement, so atomic).
+    pub async fn set_default(&self, user_id: &str, email: &str) -> anyhow::Result<()> {
+        let n = self
+            .db
+            .exec(
+                "UPDATE accounts SET is_default = CASE WHEN email = $2 THEN 1 ELSE 0 END
+                 WHERE user_id = $1 AND EXISTS (SELECT 1 FROM accounts a WHERE a.user_id = $1 AND a.email = $2)",
+                params![user_id, norm_email(email)],
+            )
+            .await?;
         if n == 0 {
             return Err(StoreError::NotFound.into());
         }
-        tx.execute(
-            "UPDATE accounts SET is_default = 0 WHERE user_id = ?1 AND email != ?2",
-            params![user_id, email],
-        )?;
-        tx.commit()?;
         Ok(())
     }
 
     // ----- MCP clients -----
 
-    pub fn save_client(&self, c: &Client) -> anyhow::Result<()> {
+    pub async fn save_client(&self, c: &Client) -> anyhow::Result<()> {
         let meta = serde_json::to_string(c)?;
-        let db = self.db.lock().unwrap();
-        db.execute(
-            "INSERT INTO mcp_clients (client_id, secret_hash, metadata, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![c.client_id, c.secret_hash, meta, now()],
-        )?;
+        self.db
+            .exec(
+                "INSERT INTO mcp_clients (client_id, secret_hash, metadata, created_at) VALUES ($1, $2, $3, $4)",
+                params![&c.client_id, &c.secret_hash, meta, now()],
+            )
+            .await?;
         Ok(())
     }
 
-    pub fn client(&self, id: &str) -> anyhow::Result<Client> {
-        let row: Option<(String, String)> = {
-            let db = self.db.lock().unwrap();
-            db.query_row(
-                "SELECT secret_hash, metadata FROM mcp_clients WHERE client_id = ?1",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+    pub async fn client(&self, id: &str) -> anyhow::Result<Client> {
+        let row = self
+            .db
+            .opt(
+                "SELECT secret_hash, metadata FROM mcp_clients WHERE client_id = $1",
+                params![id],
             )
-            .optional()?
-        };
-        let (hash, meta) = row.ok_or(StoreError::NotFound)?;
-        let mut c: Client = serde_json::from_str(&meta)?;
-        c.secret_hash = hash;
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        let mut c: Client = serde_json::from_str(&row.text(1)?)?;
+        c.secret_hash = row.text(0)?;
         Ok(c)
     }
 
     // ----- pending authorization requests -----
 
     /// Stores (or replaces) an encrypted pending authorization request.
-    pub fn save_auth_request<T: Serialize>(
+    pub async fn save_auth_request<T: Serialize>(
         &self,
         id: &str,
         v: &T,
         ttl: Duration,
     ) -> anyhow::Result<()> {
         let data = self.seal(&format!("authreq:{id}"), v)?;
-        let db = self.db.lock().unwrap();
-        db.execute(
-            "INSERT INTO auth_requests (id, data, expires_at) VALUES (?1, ?2, ?3) ON CONFLICT (id) DO UPDATE SET data = excluded.data",
-            params![id, data, now() + ttl.as_secs() as i64],
-        )?;
+        self.db
+            .exec(
+                "INSERT INTO auth_requests (id, data, expires_at) VALUES ($1, $2, $3) ON CONFLICT (id) DO UPDATE SET data = excluded.data",
+                params![id, data, now() + ttl.as_secs() as i64],
+            )
+            .await?;
         Ok(())
     }
 
-    /// Loads a pending authorization request; with consume it is deleted.
-    pub fn auth_request<T: DeserializeOwned>(&self, id: &str, consume: bool) -> anyhow::Result<T> {
-        let data: Vec<u8> = {
-            let db = self.db.lock().unwrap();
-            let data: Option<Vec<u8>> = db
-                .query_row(
-                    "SELECT data FROM auth_requests WHERE id = ?1 AND expires_at >= ?2",
-                    params![id, now()],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let data = data.ok_or(StoreError::NotFound)?;
-            if consume && db.execute("DELETE FROM auth_requests WHERE id = ?1", [id])? == 0 {
-                return Err(StoreError::NotFound.into());
-            }
-            data
+    /// Loads a pending authorization request; with consume it is deleted (once).
+    pub async fn auth_request<T: DeserializeOwned>(
+        &self,
+        id: &str,
+        consume: bool,
+    ) -> anyhow::Result<T> {
+        let sql = if consume {
+            "DELETE FROM auth_requests WHERE id = $1 AND expires_at >= $2 RETURNING data"
+        } else {
+            "SELECT data FROM auth_requests WHERE id = $1 AND expires_at >= $2"
         };
-        self.unseal(&format!("authreq:{id}"), &data)
+        let row = self
+            .db
+            .opt(sql, params![id, now()])
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        self.unseal(&format!("authreq:{id}"), &row.blob(0)?)
     }
 
     // ----- codes and tokens -----
 
-    pub fn save_code(&self, code: &str, g: &Grant, ttl: Duration) -> anyhow::Result<()> {
+    pub async fn save_code(&self, code: &str, g: &Grant, ttl: Duration) -> anyhow::Result<()> {
         let data = serde_json::to_string(g)?;
-        let db = self.db.lock().unwrap();
-        db.execute(
-            "INSERT INTO auth_codes (code_hash, user_id, data, expires_at) VALUES (?1, ?2, ?3, ?4)",
-            params![
-                self.hash(code),
-                g.user_id,
-                data,
-                now() + ttl.as_secs() as i64
-            ],
-        )?;
+        self.db
+            .exec(
+                "INSERT INTO auth_codes (code_hash, user_id, data, expires_at) VALUES ($1, $2, $3, $4)",
+                params![self.hash(code), &g.user_id, data, now() + ttl.as_secs() as i64],
+            )
+            .await?;
         Ok(())
     }
 
     /// Redeems an authorization code once. The code is kept until it expires: presenting it again
     /// revokes the tokens issued from it (RFC 9700 §4.5) and returns [`StoreError::TokenReuse`].
-    pub fn consume_code(&self, code: &str) -> anyhow::Result<Grant> {
+    pub async fn consume_code(&self, code: &str) -> anyhow::Result<Grant> {
         let h = self.hash(code);
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction()?;
-        let row: Option<(String, i64, String)> = tx
-            .query_row(
-                "SELECT data, expires_at, family FROM auth_codes WHERE code_hash = ?1",
-                [&h],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        let family = random_token("");
+        // Claiming the code is one statement: of two concurrent redemptions, one wins.
+        if let Some(r) = self
+            .db
+            .opt(
+                "UPDATE auth_codes SET family = $1 WHERE code_hash = $2 AND family = '' AND expires_at >= $3 RETURNING data",
+                params![&family, &h, now()],
             )
-            .optional()?;
-        let Some((data, exp, family)) = row.filter(|(_, exp, _)| *exp >= now()) else {
-            return Err(StoreError::NotFound.into());
-        };
-        let _ = exp;
-        if !family.is_empty() {
-            tx.execute("DELETE FROM tokens WHERE family = ?1", [&family])?;
-            tx.commit()?;
-            return Err(StoreError::TokenReuse.into());
+            .await?
+        {
+            let mut g: Grant = serde_json::from_str(&r.text(0)?)?;
+            g.family = family;
+            return Ok(g);
         }
-        let mut g: Grant = serde_json::from_str(&data)?;
-        g.family = random_token("");
-        tx.execute(
-            "UPDATE auth_codes SET family = ?1 WHERE code_hash = ?2",
-            params![g.family, h],
-        )?;
-        tx.commit()?;
-        Ok(g)
+        let used = self
+            .db
+            .opt(
+                "SELECT family FROM auth_codes WHERE code_hash = $1 AND expires_at >= $2 AND family != ''",
+                params![&h, now()],
+            )
+            .await?;
+        match used {
+            Some(r) => {
+                self.db
+                    .exec("DELETE FROM tokens WHERE family = $1", params![r.text(0)?])
+                    .await?;
+                Err(StoreError::TokenReuse.into())
+            }
+            None => Err(StoreError::NotFound.into()),
+        }
     }
 
-    pub fn save_token(
+    pub async fn save_token(
         &self,
         token: &str,
         kind: &str,
         g: &Grant,
         ttl: Duration,
     ) -> anyhow::Result<()> {
-        let db = self.db.lock().unwrap();
-        db.execute(
-            "INSERT INTO tokens (token_hash, kind, user_id, client_id, resource, scope, family, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![self.hash(token), kind, g.user_id, g.client_id, g.resource, g.scope, g.family, now() + ttl.as_secs() as i64],
-        )?;
+        self.db
+            .exec(
+                "INSERT INTO tokens (token_hash, kind, user_id, client_id, resource, scope, family, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                params![
+                    self.hash(token),
+                    kind,
+                    &g.user_id,
+                    &g.client_id,
+                    &g.resource,
+                    &g.scope,
+                    &g.family,
+                    now() + ttl.as_secs() as i64
+                ],
+            )
+            .await?;
         Ok(())
     }
 
     /// Returns a valid token of the given kind.
-    pub fn token(&self, token: &str, kind: &str) -> anyhow::Result<Grant> {
-        let db = self.db.lock().unwrap();
-        db.query_row(
-            "SELECT user_id, client_id, resource, scope, family, expires_at FROM tokens WHERE token_hash = ?1 AND kind = ?2 AND expires_at >= ?3",
-            params![self.hash(token), kind, now()],
-            |r| {
-                Ok(Grant {
-                    user_id: r.get(0)?,
-                    client_id: r.get(1)?,
-                    resource: r.get(2)?,
-                    scope: r.get(3)?,
-                    family: r.get(4)?,
-                    expires_at: r.get(5)?,
-                    ..Default::default()
-                })
-            },
-        )
-        .optional()?
-        .ok_or_else(|| StoreError::NotFound.into())
+    pub async fn token(&self, token: &str, kind: &str) -> anyhow::Result<Grant> {
+        let r = self
+            .db
+            .opt(
+                "SELECT user_id, client_id, resource, scope, family, expires_at FROM tokens WHERE token_hash = $1 AND kind = $2 AND expires_at >= $3",
+                params![self.hash(token), kind, now()],
+            )
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        grant(&r)
     }
 
     /// Marks a refresh token of client_id as used and returns its grant. Presenting an already
     /// rotated token revokes every token of its family (RFC 9700 §4.14.2).
-    pub fn rotate_refresh(&self, token: &str, client_id: &str) -> anyhow::Result<Grant> {
+    pub async fn rotate_refresh(&self, token: &str, client_id: &str) -> anyhow::Result<Grant> {
         let h = self.hash(token);
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction()?;
-        let row: Option<(String, Grant)> = tx
-            .query_row(
-                "SELECT kind, user_id, client_id, resource, scope, family, expires_at FROM tokens WHERE token_hash = ?1 AND kind IN (?2, ?3) AND expires_at >= ?4",
-                params![h, REFRESH_TOKEN, USED_REFRESH, now()],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        Grant {
-                            user_id: r.get(1)?,
-                            client_id: r.get(2)?,
-                            resource: r.get(3)?,
-                            scope: r.get(4)?,
-                            family: r.get(5)?,
-                            expires_at: r.get(6)?,
-                            ..Default::default()
-                        },
-                    ))
-                },
+        if let Some(r) = self
+            .db
+            .opt(
+                "UPDATE tokens SET kind = $1 WHERE token_hash = $2 AND kind = $3 AND client_id = $4 AND expires_at >= $5
+                 RETURNING user_id, client_id, resource, scope, family, expires_at",
+                params![USED_REFRESH, &h, REFRESH_TOKEN, client_id, now()],
             )
-            .optional()?;
-        let Some((kind, g)) = row.filter(|(_, g)| g.client_id == client_id) else {
-            return Err(StoreError::NotFound.into());
-        };
-        if kind == USED_REFRESH {
-            tx.execute("DELETE FROM tokens WHERE family = ?1", [&g.family])?;
-            tx.commit()?;
-            return Err(StoreError::TokenReuse.into());
+            .await?
+        {
+            return grant(&r);
         }
-        tx.execute(
-            "UPDATE tokens SET kind = ?1 WHERE token_hash = ?2",
-            params![USED_REFRESH, h],
-        )?;
-        tx.commit()?;
-        Ok(g)
+        let used = self
+            .db
+            .opt(
+                "SELECT family FROM tokens WHERE token_hash = $1 AND kind = $2 AND client_id = $3 AND expires_at >= $4",
+                params![&h, USED_REFRESH, client_id, now()],
+            )
+            .await?;
+        match used {
+            Some(r) => {
+                self.db
+                    .exec("DELETE FROM tokens WHERE family = $1", params![r.text(0)?])
+                    .await?;
+                Err(StoreError::TokenReuse.into())
+            }
+            None => Err(StoreError::NotFound.into()),
+        }
     }
 
     /// Deletes a token of client_id; revoking a refresh token revokes its whole family.
-    pub fn revoke_token(&self, token: &str, client_id: &str) -> anyhow::Result<()> {
+    pub async fn revoke_token(&self, token: &str, client_id: &str) -> anyhow::Result<()> {
         let h = self.hash(token);
-        let db = self.db.lock().unwrap();
-        let row: Option<(String, String)> = db
-            .query_row(
-                "SELECT family, kind FROM tokens WHERE token_hash = ?1 AND client_id = ?2",
-                params![h, client_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+        let row = self
+            .db
+            .opt(
+                "SELECT family, kind FROM tokens WHERE token_hash = $1 AND client_id = $2",
+                params![&h, client_id],
             )
-            .optional()?;
+            .await?;
         match row {
             None => {}
-            Some((_, kind)) if kind == ACCESS_TOKEN => {
-                db.execute("DELETE FROM tokens WHERE token_hash = ?1", [&h])?;
+            Some(r) if r.text(1)? == ACCESS_TOKEN => {
+                self.db
+                    .exec("DELETE FROM tokens WHERE token_hash = $1", params![&h])
+                    .await?;
             }
-            Some((family, _)) => {
-                db.execute("DELETE FROM tokens WHERE family = ?1", [&family])?;
+            Some(r) => {
+                self.db
+                    .exec("DELETE FROM tokens WHERE family = $1", params![r.text(0)?])
+                    .await?;
             }
         }
         Ok(())
     }
 }
 
+/// A grant from (user_id, client_id, resource, scope, family, expires_at).
+fn grant(r: &Row) -> anyhow::Result<Grant> {
+    Ok(Grant {
+        user_id: r.text(0)?,
+        client_id: r.text(1)?,
+        resource: r.text(2)?,
+        scope: r.text(3)?,
+        family: r.text(4)?,
+        expires_at: r.int(5)?,
+        ..Default::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn open() -> (tempfile::TempDir, Store) {
+    /// The stores to test: SQLite, and PostgreSQL in a fresh schema when
+    /// JMAP_MCP_TEST_DATABASE_URL is set.
+    async fn stores() -> Vec<(Option<tempfile::TempDir>, Store)> {
         let dir = tempfile::tempdir().unwrap();
         let (k, _) = master_key(dir.path()).unwrap();
-        let s = Store::open(dir.path(), k).unwrap();
-        (dir, s)
+        let mut out = vec![(
+            None,
+            Store::open(&Target::Sqlite(dir.path().into()), k)
+                .await
+                .unwrap(),
+        )];
+        if let Ok(url) = std::env::var("JMAP_MCP_TEST_DATABASE_URL") {
+            let schema = format!("t_{}", hex::encode(rand::random::<[u8; 6]>()));
+            let (c, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(conn);
+            c.batch_execute(&format!("CREATE SCHEMA {schema}"))
+                .await
+                .unwrap();
+            let sep = if url.contains('?') { '&' } else { '?' };
+            let url = format!("{url}{sep}options=-c%20search_path%3D{schema}");
+            out.push((
+                None,
+                Store::open(&Target::Postgres { url, ca_file: None }, k)
+                    .await
+                    .unwrap(),
+            ));
+        }
+        out[0].0 = Some(dir);
+        out
     }
 
     #[test]
@@ -739,98 +795,227 @@ mod tests {
     }
 
     #[test]
-    fn seal_roundtrip_and_aad() {
-        let (_d, s) = open();
-        let ct = s.seal("a", &"secret").unwrap();
-        assert_eq!(s.unseal::<String>("a", &ct).unwrap(), "secret");
-        assert!(s.unseal::<String>("b", &ct).is_err());
-    }
-
-    #[test]
-    fn accounts_and_default() {
-        let (_d, s) = open();
-        let u = s.upsert_user("https://auth.example.com", "sub1").unwrap();
+    fn master_key_parsing() {
+        let k = [7u8; 32];
+        assert_eq!(parse_master_key(&STANDARD.encode(k)).unwrap(), k);
         assert_eq!(
-            s.upsert_user("https://auth.example.com", "sub1").unwrap(),
-            u
+            parse_master_key(&format!(" {}\n", URL_SAFE_NO_PAD.encode(k))).unwrap(),
+            k
         );
-        assert!(s.user_exists(&u));
-        let tok = MailToken {
-            access_token: "at".into(),
-            ..Default::default()
-        };
-        for e in ["A@example.com", "b@example.com"] {
-            s.save_account(&Account {
-                id: String::new(),
-                user_id: u.clone(),
-                email: e.into(),
-                issuer: "https://auth.example.com".into(),
-                session_url: "https://mail.example.com/jmap/session".into(),
-                token: tok.clone(),
-                is_default: false,
-            })
-            .unwrap();
+        assert_eq!(parse_master_key(&hex::encode(k)).unwrap(), k);
+        assert!(parse_master_key("short").is_err());
+    }
+
+    #[tokio::test]
+    async fn seal_roundtrip_and_aad() {
+        for (_d, s) in stores().await {
+            let ct = s.seal("a", &"secret").unwrap();
+            assert_eq!(s.unseal::<String>("a", &ct).unwrap(), "secret");
+            assert!(s.unseal::<String>("b", &ct).is_err());
         }
-        s.set_default(&u, "B@example.com").unwrap();
-        let accts = s.accounts(&u).unwrap();
-        assert_eq!(accts.len(), 2);
-        assert_eq!(accts[0].email, "a@example.com");
-        assert!(accts[1].is_default && !accts[0].is_default);
-        assert!(s.set_default(&u, "nobody@example.com").is_err());
     }
 
-    #[test]
-    fn code_replay_revokes_tokens() {
-        let (_d, s) = open();
-        let u = s.upsert_user("iss", "sub").unwrap();
-        let g = Grant {
-            user_id: u,
-            client_id: "c".into(),
-            resource: "r".into(),
-            scope: "mail".into(),
-            ..Default::default()
-        };
-        s.save_code("code1", &g, Duration::from_secs(60)).unwrap();
-        let g = s.consume_code("code1").unwrap();
-        s.save_token("at1", ACCESS_TOKEN, &g, Duration::from_secs(60))
-            .unwrap();
-        assert!(s.token("at1", ACCESS_TOKEN).is_ok());
-        let err = s.consume_code("code1").unwrap_err();
-        assert!(matches!(err.downcast_ref(), Some(StoreError::TokenReuse)));
-        assert!(s.token("at1", ACCESS_TOKEN).is_err());
+    #[tokio::test]
+    async fn other_master_key_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = Target::Sqlite(dir.path().into());
+        Store::open(&t, [1; 32]).await.unwrap();
+        assert!(Store::open(&t, [1; 32]).await.is_ok());
+        let err = Store::open(&t, [2; 32]).await.err().unwrap();
+        assert!(err.to_string().contains("master key"), "{err}");
     }
 
-    #[test]
-    fn refresh_rotation_and_reuse() {
-        let (_d, s) = open();
-        let u = s.upsert_user("iss", "sub").unwrap();
-        let g = Grant {
-            user_id: u,
-            client_id: "c".into(),
-            family: "f".into(),
-            ..Default::default()
-        };
-        s.save_token("rt1", REFRESH_TOKEN, &g, Duration::from_secs(60))
+    #[tokio::test]
+    async fn accounts_and_default() {
+        for (_d, s) in stores().await {
+            let u = s
+                .upsert_user("https://auth.example.com", "sub1")
+                .await
+                .unwrap();
+            assert_eq!(
+                s.upsert_user("https://auth.example.com", "sub1")
+                    .await
+                    .unwrap(),
+                u
+            );
+            assert!(s.user_exists(&u).await);
+            assert!(!s.user_exists("u_nobody").await);
+            let tok = MailToken {
+                access_token: "at".into(),
+                ..Default::default()
+            };
+            for e in ["A@example.com", "b@example.com"] {
+                s.save_account(&Account {
+                    id: String::new(),
+                    user_id: u.clone(),
+                    email: e.into(),
+                    issuer: "https://auth.example.com".into(),
+                    session_url: "https://mail.example.com/jmap/session".into(),
+                    token: tok.clone(),
+                    is_default: false,
+                })
+                .await
+                .unwrap();
+            }
+            s.set_default(&u, "B@example.com").await.unwrap();
+            let accts = s.accounts(&u).await.unwrap();
+            assert_eq!(accts.len(), 2);
+            assert_eq!(accts[0].email, "a@example.com");
+            assert_eq!(accts[0].token.access_token, "at");
+            assert!(accts[1].is_default && !accts[0].is_default);
+            assert!(s.set_default(&u, "nobody@example.com").await.is_err());
+            assert!(s.accounts(&u).await.unwrap()[1].is_default);
+            let id = accts[0].id.clone();
+            s.update_token(
+                &id,
+                &MailToken {
+                    access_token: "new".into(),
+                    ..Default::default()
+                },
+            )
+            .await
             .unwrap();
-        s.save_token("at1", ACCESS_TOKEN, &g, Duration::from_secs(60))
-            .unwrap();
-        assert!(s.rotate_refresh("rt1", "other").is_err());
-        let g2 = s.rotate_refresh("rt1", "c").unwrap();
-        assert_eq!(g2.family, "f");
-        assert!(matches!(
-            s.rotate_refresh("rt1", "c").unwrap_err().downcast_ref(),
-            Some(StoreError::TokenReuse)
-        ));
-        assert!(s.token("at1", ACCESS_TOKEN).is_err());
+            assert_eq!(s.accounts(&u).await.unwrap()[0].token.access_token, "new");
+        }
     }
 
-    #[test]
-    fn auth_requests_consume_once() {
-        let (_d, s) = open();
-        s.save_auth_request("r1", &"pending", Duration::from_secs(60))
-            .unwrap();
-        assert_eq!(s.auth_request::<String>("r1", false).unwrap(), "pending");
-        assert_eq!(s.auth_request::<String>("r1", true).unwrap(), "pending");
-        assert!(s.auth_request::<String>("r1", true).is_err());
+    #[tokio::test]
+    async fn code_replay_revokes_tokens() {
+        for (_d, s) in stores().await {
+            let u = s.upsert_user("iss", "sub").await.unwrap();
+            let g = Grant {
+                user_id: u,
+                client_id: "c".into(),
+                resource: "r".into(),
+                scope: "mail".into(),
+                ..Default::default()
+            };
+            s.save_code("code1", &g, Duration::from_secs(60))
+                .await
+                .unwrap();
+            let g = s.consume_code("code1").await.unwrap();
+            assert!(!g.family.is_empty() && g.scope == "mail");
+            s.save_token("at1", ACCESS_TOKEN, &g, Duration::from_secs(60))
+                .await
+                .unwrap();
+            assert!(s.token("at1", ACCESS_TOKEN).await.is_ok());
+            let err = s.consume_code("code1").await.unwrap_err();
+            assert!(matches!(err.downcast_ref(), Some(StoreError::TokenReuse)));
+            assert!(s.token("at1", ACCESS_TOKEN).await.is_err());
+            assert!(is_not_found(&s.consume_code("nope").await.unwrap_err()));
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_rotation_and_reuse() {
+        for (_d, s) in stores().await {
+            let u = s.upsert_user("iss", "sub").await.unwrap();
+            let g = Grant {
+                user_id: u,
+                client_id: "c".into(),
+                family: "f".into(),
+                ..Default::default()
+            };
+            s.save_token("rt1", REFRESH_TOKEN, &g, Duration::from_secs(60))
+                .await
+                .unwrap();
+            s.save_token("at1", ACCESS_TOKEN, &g, Duration::from_secs(60))
+                .await
+                .unwrap();
+            assert!(s.rotate_refresh("rt1", "other").await.is_err());
+            let g2 = s.rotate_refresh("rt1", "c").await.unwrap();
+            assert_eq!(g2.family, "f");
+            assert!(matches!(
+                s.rotate_refresh("rt1", "c")
+                    .await
+                    .unwrap_err()
+                    .downcast_ref(),
+                Some(StoreError::TokenReuse)
+            ));
+            assert!(s.token("at1", ACCESS_TOKEN).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn revoke() {
+        for (_d, s) in stores().await {
+            let u = s.upsert_user("iss", "sub").await.unwrap();
+            let g = Grant {
+                user_id: u,
+                client_id: "c".into(),
+                family: "f2".into(),
+                ..Default::default()
+            };
+            for (t, k) in [
+                ("a1", ACCESS_TOKEN),
+                ("a2", ACCESS_TOKEN),
+                ("r1", REFRESH_TOKEN),
+            ] {
+                s.save_token(t, k, &g, Duration::from_secs(60))
+                    .await
+                    .unwrap();
+            }
+            s.revoke_token("a1", "c").await.unwrap();
+            assert!(s.token("a1", ACCESS_TOKEN).await.is_err());
+            assert!(s.token("a2", ACCESS_TOKEN).await.is_ok());
+            s.revoke_token("r1", "other").await.unwrap();
+            assert!(s.token("r1", REFRESH_TOKEN).await.is_ok());
+            s.revoke_token("r1", "c").await.unwrap();
+            assert!(s.token("a2", ACCESS_TOKEN).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_requests_consume_once() {
+        for (_d, s) in stores().await {
+            s.save_auth_request("r1", &"pending", Duration::from_secs(60))
+                .await
+                .unwrap();
+            assert_eq!(
+                s.auth_request::<String>("r1", false).await.unwrap(),
+                "pending"
+            );
+            assert_eq!(
+                s.auth_request::<String>("r1", true).await.unwrap(),
+                "pending"
+            );
+            assert!(s.auth_request::<String>("r1", true).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn clients_hosts_checkpoints() {
+        for (_d, s) in stores().await {
+            let c = Client {
+                client_id: "mcp_1".into(),
+                client_name: "T".into(),
+                redirect_uris: vec!["http://127.0.0.1/cb".into()],
+                auth_method: "none".into(),
+                secret_hash: "h".into(),
+            };
+            s.save_client(&c).await.unwrap();
+            let back = s.client("mcp_1").await.unwrap();
+            assert_eq!(
+                (back.client_name.as_str(), back.secret_hash.as_str()),
+                ("T", "h")
+            );
+            assert!(is_not_found(&s.client("mcp_2").await.unwrap_err()));
+            assert!(s.checkpoint("u", "A@x", "n").await.unwrap().is_none());
+            s.save_checkpoint("u", "A@x", "n", "{\"a\":1}")
+                .await
+                .unwrap();
+            s.save_checkpoint("u", "a@x", "n", "{\"a\":2}")
+                .await
+                .unwrap();
+            assert_eq!(
+                s.checkpoint("u", "a@X", "n").await.unwrap().unwrap(),
+                "{\"a\":2}"
+            );
+            assert!(is_not_found(
+                &s.host("https://x", "bridge").await.unwrap_err()
+            ));
+            assert!(s.static_hosts("bridge").await.unwrap().is_empty());
+            s.purge().await.unwrap();
+        }
     }
 }

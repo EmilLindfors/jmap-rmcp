@@ -217,6 +217,38 @@ The server must sit behind HTTPS for remote clients. [`deploy/`](deploy) contain
   Copy `.env.example` to `.env`, set `MCP_DOMAIN`, then run `docker compose up -d`.
 - `jmap-rmcp.service`: a hardened systemd unit, for running the binary behind your own reverse proxy.
 
+### PostgreSQL
+
+By default the server keeps its state in SQLite in the data directory, next to `master.key`.
+To keep it in PostgreSQL instead, set `JMAP_MCP_DATABASE_URL` and give the master key in
+`JMAP_MCP_MASTER_KEY` (generate one with `openssl rand -base64 32`):
+
+```sh
+docker run -d --name jmap-rmcp -p 8080:8080 \
+  -e JMAP_MCP_PUBLIC_URL=https://mcp.example.com \
+  -e JMAP_MCP_DATABASE_URL=postgres://jmap_mcp:password@db.internal:5432/jmap_mcp \
+  -e JMAP_MCP_MASTER_KEY=... \
+  jmap-rmcp serve
+```
+
+- Everything goes there: users, connected accounts and their encrypted mail-server tokens, MCP
+  clients, codes and tokens, and `whats_new` checkpoints. The container needs no volume.
+- The tables live in their own schema, `jmap_mcp`, created on first start (the database user needs
+  the `CREATE` privilege on the database, or create the schema beforehand and grant it). Setting a
+  `search_path` in the URL's `options` uses that instead. Migrations run at start-up, one instance
+  at a time.
+- TLS: `sslmode=prefer` (the default) and `require` use TLS when the server offers it, and
+  certificates are always verified against the system's roots plus `JMAP_MCP_DATABASE_CA_FILE`
+  (`verify-ca` and `verify-full` are accepted and mean the same). Use `sslmode=disable` for a
+  server on a private network without TLS.
+- Several instances can share the database behind a load balancer. They must all use the same
+  master key: an instance with another key refuses to start rather than fail to read the stored
+  tokens. A refreshed mail-server token is saved in the database, and the other instances read it
+  from there before refreshing again. MCP clients older than protocol `2026-07-28` keep a session
+  on the instance they started on: use sticky sessions, or `--stateless`.
+- Back up the database and keep the master key safe: without it the stored tokens cannot be read,
+  and users have to sign in again.
+
 Without `--public-url`, the public address is derived from `X-Forwarded-Proto`,
 `X-Forwarded-Host` and `X-Forwarded-Prefix`. Set it explicitly when you can.
 
@@ -233,7 +265,10 @@ Every flag has an environment variable.
 |---|---|---|
 | `JMAP_MCP_LISTEN` | `--listen` | Listen address (default `0.0.0.0:8080`) |
 | `JMAP_MCP_PUBLIC_URL` | `--public-url` | Public base URL, e.g. `https://mcp.example.com` |
-| `JMAP_MCP_DATA_DIR` | `--data-dir` | Master key and database (default `~/.config/jmap-mcp`; `/data` in Docker) |
+| `JMAP_MCP_DATA_DIR` | `--data-dir` | Master key and SQLite database (default `~/.config/jmap-mcp`; `/data` in Docker) |
+| `JMAP_MCP_DATABASE_URL` | `--database-url` | PostgreSQL URL instead of SQLite, e.g. `postgres://user:password@host/db` |
+| `JMAP_MCP_DATABASE_CA_FILE` | `--database-ca-file` | Extra CA certificate (PEM) for the PostgreSQL server's TLS certificate |
+| `JMAP_MCP_MASTER_KEY` | `--master-key` | Master key (32 bytes, base64 or hex) instead of `master.key` in the data directory |
 | `JMAP_MCP_ENABLE_SEND` | `--enable-send` | Offer `send_email` |
 | `JMAP_MCP_STATELESS` | `--stateless` | No MCP sessions for pre-2026-07-28 clients (for load-balanced replicas) |
 | `JMAP_MCP_ALLOW_PRIVATE_NETWORKS` | `--allow-private-networks` | Allow mail servers on private/loopback addresses |
@@ -255,7 +290,8 @@ Commands: `serve`, `stdio`, `admin-token`, `healthcheck`.
 - **Mail-server leg:** ID tokens are checked for nonce, issuer and audience. A sign-in cookie binds
   the callback to the browser that started it.
 - **Stored secrets:** mail-server tokens are encrypted with AES-256-GCM, using keys derived from
-  `master.key` (mode 0600). Back up the data directory, and keep it private.
+  the master key (`master.key`, mode 0600, or `JMAP_MCP_MASTER_KEY`), so a copy of the database
+  alone reveals no token. Back up the data directory or the database, and keep the key private.
 - **SSRF protection:** outbound requests refuse private, loopback and link-local addresses unless
   `--allow-private-networks` is set. This applies to every DNS answer and every redirect.
 - **Attachment links:** HMAC-signed, valid for 15 minutes, and served as downloads with a sandboxing CSP.
@@ -265,17 +301,20 @@ Commands: `serve`, `stdio`, `admin-token`, `healthcheck`.
 ## Development
 
 ```sh
-cargo test                 # unit tests
+cargo test                 # unit tests (store tests also on PostgreSQL with JMAP_MCP_TEST_DATABASE_URL)
 scripts/e2e/run.sh         # end to end against a disposable Stalwart in Docker
 ```
 
-The end-to-end script needs Docker and Python 3, and publishes Stalwart on `127.0.0.1:443`.
-It runs the following against both modes:
+The end-to-end script needs Docker, Python 3 and OpenSSL, and publishes Stalwart on
+`127.0.0.1:443` and PostgreSQL on `127.0.0.1:55432` (image `PG_IMAGE`, by default the official
+image through `mirror.gcr.io`). The static server uses SQLite; the OAuth bridge runs as two
+instances sharing PostgreSQL. It runs the following against both modes:
 
 - every tool;
 - classic elicitation;
 - the 2026-07-28 `input_required` flow;
-- the complete OAuth flow through Stalwart's login;
+- the complete OAuth flow through Stalwart's login, a token issued by one bridge instance used on
+  the other, and an instance with another master key refusing the database;
 - the calendar and contact flow: importing an airline booking, its schedule change and its
   cancellation, an inline invitation and a vCard; creating events and contacts; birthdays;
 - `whats_new`: new mail without drafts and sent mail, redelivery until `mark_handled`, paging, a

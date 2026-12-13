@@ -219,7 +219,7 @@ pub async fn register(State(app): State<Arc<App>>, body: axum::body::Bytes) -> R
             );
         }
     };
-    if let Err(e) = st.save_client(&c) {
+    if let Err(e) = st.save_client(&c).await {
         tracing::error!("saving client: {e:#}");
         return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "");
     }
@@ -246,7 +246,7 @@ impl App {
     pub async fn lookup_client(&self, id: &str) -> anyhow::Result<store::Client> {
         let (st, _) = self.oauth().ok_or_else(|| anyhow::anyhow!("no OAuth"))?;
         if !id.starts_with("https://") {
-            return st.client(id);
+            return st.client(id).await;
         }
         if let Some((c, exp)) = self.cimd.lock().unwrap().get(id)
             && Instant::now() < *exp
@@ -452,7 +452,7 @@ pub async fn authorize(
         );
     }
     let id = random_token("");
-    if let Err(e) = st.save_auth_request(&id, &p, REQUEST_TTL) {
+    if let Err(e) = st.save_auth_request(&id, &p, REQUEST_TTL).await {
         tracing::error!("saving authorization request: {e:#}");
         return pages::page(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -492,11 +492,11 @@ pub async fn authorize_submit(
         return StatusCode::NOT_FOUND.into_response();
     };
     let base = app.base(&headers);
-    let Ok(mut p) = st.auth_request::<Pending>(&f.request, false) else {
+    let Ok(mut p) = st.auth_request::<Pending>(&f.request, false).await else {
         return expired();
     };
     if f.action != "allow" {
-        let _ = st.auth_request::<Pending>(&f.request, true);
+        let _ = st.auth_request::<Pending>(&f.request, true).await;
         return redirect_error(&p, &base, "access_denied", "the user denied access");
     }
     let email = f.email.trim().to_string();
@@ -552,7 +552,11 @@ pub async fn authorize_submit(
     p.verifier = random_token("");
     p.nonce = random_token("");
     p.cookie = random_token("");
-    if st.save_auth_request(&f.request, &p, REQUEST_TTL).is_err() {
+    if st
+        .save_auth_request(&f.request, &p, REQUEST_TTL)
+        .await
+        .is_err()
+    {
         return pages::page(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Error",
@@ -598,14 +602,14 @@ pub async fn authorize_submit(
 /// Returns this bridge's registration at the mail authorization server, registering if needed.
 async fn mail_host(app: &App, meta: &mailauth::Meta, callback: &str) -> anyhow::Result<Host> {
     let (st, _) = app.oauth().ok_or_else(|| anyhow::anyhow!("no OAuth"))?;
-    match st.host(&meta.issuer, HOST_KIND) {
+    match st.host(&meta.issuer, HOST_KIND).await {
         Ok(mut h)
             if h.registration.is_static
                 || h.registration.redirect_uris.iter().any(|u| u == callback) =>
         {
             if !h.registration.is_static && h.meta != *meta {
                 h.meta = meta.clone();
-                st.save_host(&meta.issuer, HOST_KIND, &h)?;
+                st.save_host(&meta.issuer, HOST_KIND, &h).await?;
             }
             return Ok(h);
         }
@@ -621,7 +625,7 @@ async fn mail_host(app: &App, meta: &mailauth::Meta, callback: &str) -> anyhow::
         meta: meta.clone(),
         registration: reg,
     };
-    st.save_host(&meta.issuer, HOST_KIND, &h)?;
+    st.save_host(&meta.issuer, HOST_KIND, &h).await?;
     Ok(h)
 }
 
@@ -647,7 +651,7 @@ pub async fn callback(
     };
     let get = |k: &str| q.get(k).map(String::as_str).unwrap_or_default();
     let base = app.base(&headers);
-    let p: Pending = match st.auth_request(get("state"), true) {
+    let p: Pending = match st.auth_request(get("state"), true).await {
         Ok(p) if !Pending::issuer_empty(&p) => p,
         _ => return expired(),
     };
@@ -696,7 +700,7 @@ async fn finish_callback(
             &format!("the mail server refused: {}", get("error")),
         );
     }
-    let Ok(h) = st.host(&p.issuer, HOST_KIND) else {
+    let Ok(h) = st.host(&p.issuer, HOST_KIND).await else {
         return redirect_error(p, base, "server_error", "unknown mail server");
     };
     if let Err(e) = mailauth::check_issuer(&h.meta, q.get("iss").map(String::as_str)) {
@@ -771,17 +775,19 @@ async fn finish_callback(
     } else {
         p.email.clone()
     };
-    let result = (|| -> anyhow::Result<String> {
-        let user_id = st.upsert_user(&p.issuer, &subject)?;
-        let account_id = st.save_account(&store::Account {
-            id: String::new(),
-            user_id: user_id.clone(),
-            email,
-            issuer: p.issuer.clone(),
-            session_url: p.session_url.clone(),
-            token: mail_token,
-            is_default: false,
-        })?;
+    let result = async {
+        let user_id = st.upsert_user(&p.issuer, &subject).await?;
+        let account_id = st
+            .save_account(&store::Account {
+                id: String::new(),
+                user_id: user_id.clone(),
+                email,
+                issuer: p.issuer.clone(),
+                session_url: p.session_url.clone(),
+                token: mail_token,
+                is_default: false,
+            })
+            .await?;
         backend.forget(&account_id);
         let code = random_token("jmcp_c_");
         st.save_code(
@@ -796,9 +802,11 @@ async fn finish_callback(
                 ..Default::default()
             },
             CODE_TTL,
-        )?;
-        Ok(code)
-    })();
+        )
+        .await?;
+        anyhow::Ok(code)
+    }
+    .await;
     match result {
         Ok(code) => {
             tracing::info!(issuer = %p.issuer, client = %p.client_name, "user authorized a client");
@@ -884,7 +892,7 @@ pub async fn token(
                     "invalid code_verifier",
                 );
             }
-            let g = match st.consume_code(get("code")) {
+            let g = match st.consume_code(get("code")).await {
                 Ok(g) => g,
                 Err(_) => {
                     return oauth_error(
@@ -921,7 +929,10 @@ pub async fn token(
             }
             g
         }
-        "refresh_token" => match st.rotate_refresh(get("refresh_token"), &client.client_id) {
+        "refresh_token" => match st
+            .rotate_refresh(get("refresh_token"), &client.client_id)
+            .await
+        {
             Ok(g) => g,
             Err(e) => {
                 if matches!(e.downcast_ref::<StoreError>(), Some(StoreError::TokenReuse)) {
@@ -944,13 +955,20 @@ pub async fn token(
             "resource mismatch",
         );
     }
-    if !st.user_exists(&g.user_id) {
+    if !st.user_exists(&g.user_id).await {
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "unknown user");
     }
     let (access, refresh) = (random_token("jmcp_at_"), random_token("jmcp_rt_"));
-    let saved = st
+    let saved = match st
         .save_token(&access, store::ACCESS_TOKEN, &g, ACCESS_TTL)
-        .and_then(|_| st.save_token(&refresh, store::REFRESH_TOKEN, &g, REFRESH_TTL));
+        .await
+    {
+        Ok(()) => {
+            st.save_token(&refresh, store::REFRESH_TOKEN, &g, REFRESH_TTL)
+                .await
+        }
+        Err(e) => Err(e),
+    };
     if let Err(e) = saved {
         tracing::error!("saving tokens: {e:#}");
         return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "");
@@ -983,6 +1001,7 @@ pub async fn revoke(
             form.get("token").map(String::as_str).unwrap_or_default(),
             &client.client_id,
         )
+        .await
         .is_err()
     {
         return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "");
