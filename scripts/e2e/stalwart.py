@@ -44,7 +44,7 @@ res = wait(lambda: jmap(b, "admin", boot, [["x:Bootstrap/set", {"update": {"sing
 upd = res[0][1]["updated"]["singleton"]
 admin_user, admin_pass = upd["username"], upd["secret"]
 sh("docker", "restart", NAME)
-addr = port("443")
+addr = wait(lambda: port("443"))
 base = "https://" + addr
 wait(lambda: opener.open(base + "/.well-known/oauth-authorization-server", timeout=5).read())
 doms = jmap(base, admin_user, admin_pass, [["x:Domain/query", {}, "d"]])[0][1]["ids"]
