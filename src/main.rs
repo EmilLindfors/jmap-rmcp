@@ -10,6 +10,7 @@ mod jscal;
 mod mailauth;
 mod mailview;
 mod netguard;
+mod pdf;
 mod store;
 mod tools;
 
@@ -30,6 +31,11 @@ use crate::{
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // Before the runtime: the PDF reader is one thread, and limits its own
+    // address space, which a runtime's worker threads would use up.
+    if let Command::PdfText { max_memory } = cli.command {
+        return pdf::child(max_memory);
+    }
     // Logs go to stderr: in stdio mode, stdout carries the protocol.
     // A bare level applies to this program (dependencies log warnings only); a full directive
     // list such as "info,rmcp=debug" is used as is.
@@ -70,6 +76,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             Ok(())
         }
         Command::Healthcheck { listen } => healthcheck(&listen).await,
+        Command::PdfText { .. } => bail!("pdf-text runs before the runtime starts"),
     }
 }
 

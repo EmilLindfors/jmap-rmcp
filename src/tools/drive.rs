@@ -45,7 +45,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool::<GetFileInput>(
             "get_file",
-            format!("Read a file by path or id: text inline (cut to max_length), images as images, other files (PDF, office documents...) as a short-lived download link.{UNTRUSTED_FILES}"),
+            format!("Read a file by path or id: text inline (cut to max_length), images as images, a PDF as its text or, when scanned, as the file itself, other files (office documents...) as a short-lived download link.{UNTRUSTED_FILES}"),
             read_only("Read file"),
         ),
         tool::<SaveAttachmentInput>(

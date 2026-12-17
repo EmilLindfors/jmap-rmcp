@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use base64::Engine;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
-use rmcp::model::{CallToolResult, ContentBlock, Tool, ToolAnnotations};
+use rmcp::model::{CallToolResult, ContentBlock, ResourceContents, Tool, ToolAnnotations};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -23,6 +23,9 @@ const DEFAULT_BODY_LEN: usize = 10_000;
 const MAX_BODY_LEN: usize = 200_000;
 const INLINE_TEXT_MAX: u64 = 512 << 10;
 const INLINE_IMAGE_MAX: u64 = 1 << 20;
+/// The largest scan sent as a file. korps shows a file up to 4 MiB to its
+/// model, and names a larger one without sending it.
+const INLINE_PDF_MAX: u64 = 4 << 20;
 
 pub fn tools() -> Vec<Tool> {
     vec![
@@ -48,7 +51,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool::<GetAttachmentInput>(
             "get_attachment",
-            format!("Get an attachment of an email. Text and small images are returned inline; larger or binary files are returned as a short-lived download link or a local file path.{UNTRUSTED}"),
+            format!("Get an attachment of an email. Text and small images are returned inline. A PDF is returned as its text; a scanned PDF, which has no text, as the file itself for you to read. Larger or other binary files are returned as a short-lived download link or a local file path.{UNTRUSTED}"),
             read_only("Get attachment"),
         ),
     ]
@@ -628,8 +631,8 @@ impl MailServer {
         }))
     }
 
-    /// A blob as a tool result: text inline (cut to max_length), images as images, other or
-    /// large files as a short-lived link.
+    /// A blob as a tool result: text inline (cut to max_length), images as images, a PDF as its
+    /// text or a scan as the file itself, other or large files as a short-lived link.
     pub(super) async fn blob_result(
         &self,
         d: &Dialog<'_>,
@@ -639,6 +642,12 @@ impl MailServer {
         max_length: Option<usize>,
     ) -> Result<CallToolResult, Stop> {
         let mt = media_type(&att.content_type);
+        if is_pdf(&mt, &att.name)
+            && att.size <= crate::pdf::MAX_PDF
+            && let Some(result) = self.pdf_result(acct, account_id, att, max_length).await?
+        {
+            return Ok(result);
+        }
         let image = mt.starts_with("image/");
         let inline = (is_text(&att.content_type) && att.size <= INLINE_TEXT_MAX)
             || (image && att.size <= INLINE_IMAGE_MAX);
@@ -667,11 +676,105 @@ impl MailServer {
             &json!({"name": att.name, "type": att.content_type, "size": att.size, "content": content, "truncated": truncated}),
         )
     }
+
+    /// A PDF as a tool result: its text layer as text, so a number in it is exact. A scan has
+    /// no text layer, and a PDF the reader fails on may still be readable to the client: either
+    /// is sent as the file itself, for a client that reads PDFs. `None` when it is too large to
+    /// send, and the PDF is linked like any other file.
+    async fn pdf_result(
+        &self,
+        acct: &super::Account,
+        account_id: &str,
+        att: &Attachment,
+        max_length: Option<usize>,
+    ) -> Result<Option<CallToolResult>, Stop> {
+        let max = crate::pdf::MAX_PDF;
+        let data = acct
+            .client
+            .download_bytes(
+                account_id,
+                &att.id,
+                &att.name,
+                &att.content_type,
+                max as usize,
+            )
+            .await?;
+        if data.len() as u64 > max {
+            return Ok(None);
+        }
+        let (pages, read) = match crate::pdf::read(&data).await {
+            crate::pdf::Text::Pages(pages) if crate::pdf::has_text_layer(&pages) => {
+                let text = crate::pdf::text(&pages);
+                let (content, truncated) = mailview::truncate(&text, body_limit(max_length));
+                return json(&json!({
+                    "name": att.name, "type": att.content_type, "size": att.size,
+                    "pages": pages.len(), "read": "the PDF's text layer",
+                    "content": content, "truncated": truncated,
+                }))
+                .map(Some);
+            }
+            crate::pdf::Text::Pages(pages) => (
+                Some(pages.len()),
+                "it has no text layer, so it is likely a scan".to_string(),
+            ),
+            crate::pdf::Text::Unreadable(why) => {
+                tracing::info!(attachment = %att.name, "the PDF reader failed: {why}");
+                (None, format!("its text could not be read: {why}"))
+            }
+        };
+        if data.len() as u64 > INLINE_PDF_MAX {
+            return Ok(None);
+        }
+        let note = json!({
+            "name": att.name, "type": att.content_type, "size": att.size, "pages": pages,
+            "read": format!("{read}. The file is attached for you to read."),
+        });
+        let blob = base64::engine::general_purpose::STANDARD.encode(&data);
+        let file = ResourceContents::blob(blob, attachment_uri(&att.name))
+            .with_mime_type("application/pdf");
+        Ok(Some(CallToolResult::success(vec![
+            ContentBlock::text(note.to_string()),
+            ContentBlock::resource(file),
+        ])))
+    }
+}
+
+/// Whether an attachment is a PDF: by its type, or by its name when the sender's mail program
+/// gave it no type of its own.
+fn is_pdf(media_type: &str, name: &str) -> bool {
+    media_type == "application/pdf"
+        || (media_type == "application/octet-stream" && name.to_ascii_lowercase().ends_with(".pdf"))
+}
+
+/// A name for a file sent with a result. Not its download link, which is a credential for as
+/// long as it lasts, and would travel with the file to whatever reads it.
+fn attachment_uri(name: &str) -> String {
+    let mut uri = url::Url::parse("jmap-mcp://attachment").expect("a valid URL");
+    if let Ok(mut path) = uri.path_segments_mut() {
+        path.push(name);
+    }
+    uri.to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pdf_is_known_by_its_type_or_its_name() {
+        assert!(is_pdf("application/pdf", "faktura"));
+        assert!(is_pdf("application/octet-stream", "Faktura.PDF"));
+        assert!(!is_pdf("application/octet-stream", "faktura.zip"));
+        assert!(!is_pdf("image/png", "scan.pdf"));
+    }
+
+    #[test]
+    fn a_sent_file_is_named_by_a_uri_that_is_not_its_link() {
+        assert_eq!(
+            attachment_uri("Faktura 4711/ø.pdf"),
+            "jmap-mcp://attachment/Faktura%204711%2F%C3%B8.pdf"
+        );
+    }
 
     fn mb(id: &str, name: &str, parent: Option<&str>, role: Option<&str>) -> Mailbox {
         Mailbox {

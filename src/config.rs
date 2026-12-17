@@ -38,6 +38,14 @@ pub enum Command {
         #[arg(long, env = "JMAP_MCP_LISTEN", default_value = "0.0.0.0:8080")]
         listen: String,
     },
+    /// Read a PDF on standard input and write its pages' text as JSON. The
+    /// server runs this itself, in a child limited in memory and CPU time.
+    #[command(hide = true)]
+    PdfText {
+        /// Address space limit in bytes, lowered by tests
+        #[arg(long)]
+        max_memory: Option<u64>,
+    },
 }
 
 #[derive(Debug, Args, Clone)]
