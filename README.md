@@ -32,6 +32,7 @@ Both modes serve MCP at `https://<your host>/mcp`.
 | `search_emails` | Search by text, sender, recipient, subject, folder, dates, flags, attachments |
 | `get_email`, `get_thread` | Full message or conversation, HTML converted to text |
 | `get_attachment` | Text inline, images as images, a PDF as its text (a scan as the file itself), larger files as a short-lived signed link |
+| `archive_attachment` | Copies an attachment into an S3 bucket under the SHA-256 of its bytes (the bytes never pass through the assistant) and returns its address, `s3://<bucket>/<sha256>.<ext>`. Offered only when an archive is configured |
 | `update_emails` | Mark read/unread, flag/unflag |
 | `move_emails`, `create_folder` | Organize mail |
 | `delete_emails` | Move to trash, or delete permanently after confirmation |
@@ -349,6 +350,9 @@ Every flag has an environment variable.
 | `JMAP_MCP_DATABASE_CA_FILE` | `--database-ca-file` | Extra CA certificate (PEM) for the PostgreSQL server's TLS certificate |
 | `JMAP_MCP_MASTER_KEY` | `--master-key` | Master key (32 bytes, base64 or hex) instead of `master.key` in the data directory |
 | `JMAP_MCP_ENABLE_SEND` | `--enable-send` | Offer `send_email` |
+| `JMAP_MCP_S3_ENDPOINT`, `JMAP_MCP_S3_BUCKET` | `--s3-endpoint`, `--s3-bucket` | Offer `archive_attachment`, putting originals in this bucket. Plain `http://`, path-style: a store on loopback or a tailnet |
+| `JMAP_MCP_S3_ACCESS_KEY`, `JMAP_MCP_S3_SECRET_KEY` | `--s3-access-key`, `--s3-secret-key` | A key that may only put objects in the bucket. A file is kept under its hash, so putting it again writes the same bytes |
+| `JMAP_MCP_S3_REGION` | `--s3-region` | Region the requests are signed for, default `us-east-1` |
 | `JMAP_MCP_STATELESS` | `--stateless` | No MCP sessions for pre-2026-07-28 clients (for load-balanced replicas) |
 | `JMAP_MCP_ALLOW_PRIVATE_NETWORKS` | `--allow-private-networks` | Allow mail servers on private/loopback addresses |
 | `JMAP_MCP_LOG_LEVEL` | `--log-level` | `info` by default; also takes a tracing filter |
