@@ -31,7 +31,7 @@ Both modes serve MCP at `https://<your host>/mcp`.
 | `list_mailboxes` | Folders with paths, roles and counts |
 | `search_emails` | Search by text, sender, recipient, subject, folder, dates, flags, attachments |
 | `get_email`, `get_thread` | Full message or conversation, HTML converted to text |
-| `get_attachment` | Text inline, images as images, larger files as a short-lived signed link |
+| `get_attachment` | Text inline, images as images, a PDF as its text (a scan as the file itself), larger files as a short-lived signed link |
 | `update_emails` | Mark read/unread, flag/unflag |
 | `move_emails`, `create_folder` | Organize mail |
 | `delete_emails` | Move to trash, or delete permanently after confirmation |
@@ -75,7 +75,7 @@ File storage (when the server offers JMAP FileNode, as Stalwart does; the same f
 |---|---|
 | `list_files` | A folder by path (`Documents/Receipts`), with types, sizes and dates |
 | `search_files` | By name (substring or `*` pattern) and/or text in names and contents, within a folder or of one media type |
-| `get_file` | Text inline, images as images, other files as a short-lived signed link |
+| `get_file` | Text inline, images as images, a PDF as its text (a scan as the file itself), other files as a short-lived signed link |
 | `save_attachment_to_drive` | Copies an email attachment into a folder on the server (the bytes never pass through the assistant), creating the folder if needed. A file of the same name is never overwritten: one of the same size counts as already saved, otherwise the call fails unless `on_conflict` is `rename` |
 | `create_drive_folder`, `move_file` | Organize files and folders |
 | `delete_file` | Delete a file, or a folder (non-empty only with `recursive`), after confirmation |
@@ -374,6 +374,10 @@ Commands: `serve`, `stdio`, `admin-token`, `healthcheck`.
 - **SSRF protection:** outbound requests refuse private, loopback and link-local addresses unless
   `--allow-private-networks` is set. This applies to every DNS answer and every redirect.
 - **Attachment links:** HMAC-signed, valid for 15 minutes, and served as downloads with a sandboxing CSP.
+- **PDFs:** a PDF's text is read in a child process (`jmap-rmcp pdf-text`) with an empty
+  environment, 512 MiB of address space on Linux, 20 s of CPU time and a 30 s deadline, two at a
+  time. A crafted PDF that panics, loops or inflates its streams stops only the child. A PDF over
+  20 MB is not read, and a scan is sent as a file only up to 4 MB.
 - **Rate limits and form protection:** the OAuth endpoints are rate limited, and the HTML forms
   refuse cross-origin posts.
 
