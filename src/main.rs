@@ -1,5 +1,6 @@
 //! jmap-rmcp: an MCP server giving AI assistants access to JMAP mailboxes.
 
+mod archive;
 mod backend;
 mod config;
 mod db;
@@ -160,6 +161,7 @@ async fn serve(g: &Global, args: ServeArgs) -> anyhow::Result<()> {
     let server = MailServer::new(Options {
         backend: backend.clone(),
         send_enabled: g.enable_send,
+        archive: archive(g)?,
         mode,
         state_key: keys.key("mrtr-request-state"),
         default_user: None,
@@ -174,6 +176,15 @@ async fn serve(g: &Global, args: ServeArgs) -> anyhow::Result<()> {
         g.enable_send,
     );
     http::serve(app, server, &args.listen, args.stateless, shutdown_token()).await
+}
+
+/// The attachment archive the settings name, if any.
+fn archive(g: &Global) -> anyhow::Result<Option<Arc<archive::Archive>>> {
+    let archive = archive::Archive::from_global(g)?;
+    if let Some(a) = &archive {
+        tracing::info!(bucket = %a.uri(""), "archive_attachment is offered");
+    }
+    Ok(archive.map(Arc::new))
 }
 
 async fn stdio(g: &Global, args: StaticArgs) -> anyhow::Result<()> {
@@ -200,6 +211,7 @@ async fn stdio(g: &Global, args: StaticArgs) -> anyhow::Result<()> {
     let server = MailServer::new(Options {
         backend: b,
         send_enabled: g.enable_send,
+        archive: archive(g)?,
         mode: "stdio",
         state_key: keys.key("mrtr-request-state"),
         default_user: Some(UserCtx {

@@ -79,6 +79,8 @@ pub trait Backend: Send + Sync {
 pub struct Options {
     pub backend: Arc<dyn Backend>,
     pub send_enabled: bool,
+    /// Where archive_attachment puts originals; the tool is offered only with one.
+    pub archive: Option<Arc<crate::archive::Archive>>,
     pub mode: &'static str,
     /// Key sealing the MRTR request state (derived from the master key).
     pub state_key: [u8; 32],
@@ -99,6 +101,7 @@ pub struct MailServer {
 struct Inner {
     backend: Arc<dyn Backend>,
     send_enabled: bool,
+    archive: Option<Arc<crate::archive::Archive>>,
     mode: &'static str,
     codec: RequestStateCodec,
     default_user: Option<UserCtx>,
@@ -145,6 +148,7 @@ impl MailServer {
             inner: Arc::new(Inner {
                 backend: opts.backend,
                 send_enabled: opts.send_enabled,
+                archive: opts.archive,
                 mode: opts.mode,
                 codec: RequestStateCodec::try_new(opts.state_key.to_vec()).expect("32-byte key"),
                 default_user: opts.default_user,
@@ -196,6 +200,9 @@ impl MailServer {
     fn tools(&self, caps: &BTreeSet<&'static str>) -> Vec<Tool> {
         let mut tools = vec![accounts::list_accounts_tool()];
         tools.extend(read::tools());
+        if self.inner.archive.is_some() {
+            tools.push(read::archive_tool());
+        }
         tools.extend(changes::tools());
         tools.extend(write::tools());
         if caps.contains(jmap::CAP_SUBMISSION) {
@@ -248,6 +255,9 @@ impl MailServer {
             "delete_emails" => self.delete_emails(d, parse(args)?).await,
             "create_draft" => self.create_draft(d, parse(args)?).await,
             "send_email" if self.inner.send_enabled => self.send_email(d, parse(args)?).await,
+            "archive_attachment" if self.inner.archive.is_some() => {
+                self.archive_attachment(d, parse(args)?).await
+            }
             "vacation_response" => self.vacation(d, parse(args)?).await,
             "sieve_scripts" => self.sieve(d, parse(args)?).await,
             "suggest_filters" => self.suggest_filters(d, parse(args)?).await,

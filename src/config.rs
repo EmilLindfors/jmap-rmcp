@@ -75,6 +75,37 @@ pub struct Global {
     /// Register send_email (every message is still confirmed by the user)
     #[arg(long, env = "JMAP_MCP_ENABLE_SEND", global = true)]
     pub enable_send: bool,
+    /// S3 endpoint archive_attachment puts originals at, such as http://127.0.0.1:9000 (plain
+    /// HTTP, path-style). The tool is offered only with the endpoint, the bucket and both keys.
+    #[arg(long, env = "JMAP_MCP_S3_ENDPOINT", global = true)]
+    pub s3_endpoint: Option<String>,
+    /// Bucket archive_attachment puts originals in
+    #[arg(long, env = "JMAP_MCP_S3_BUCKET", global = true)]
+    pub s3_bucket: Option<String>,
+    /// Region the archive's requests are signed for
+    #[arg(
+        long,
+        env = "JMAP_MCP_S3_REGION",
+        default_value = "us-east-1",
+        global = true
+    )]
+    pub s3_region: String,
+    /// Access key that may put objects in the archive's bucket; it needs nothing else
+    #[arg(
+        long,
+        env = "JMAP_MCP_S3_ACCESS_KEY",
+        global = true,
+        hide_env_values = true
+    )]
+    pub s3_access_key: Option<String>,
+    /// Secret of that key
+    #[arg(
+        long,
+        env = "JMAP_MCP_S3_SECRET_KEY",
+        global = true,
+        hide_env_values = true
+    )]
+    pub s3_secret_key: Option<String>,
     /// Allow mail servers on private or loopback addresses (disables part of the SSRF protection)
     #[arg(long, env = "JMAP_MCP_ALLOW_PRIVATE_NETWORKS", global = true)]
     pub allow_private_networks: bool,

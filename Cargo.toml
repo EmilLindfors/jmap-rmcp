@@ -40,6 +40,8 @@ sha2 = "0.10"
 rand = "0.8"
 base64 = "0.22"
 hex = "0.4"
+# archive_attachment: rusty-s3 signs puts, reqwest carries them.
+rusty-s3 = { version = "0.10", default-features = false, features = ["rustcrypto"] }
 subtle = "2"
 psl = "2"
 mailparse = "0.16"

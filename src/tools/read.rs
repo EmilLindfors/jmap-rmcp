@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use base64::Engine;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
-use rmcp::model::{CallToolResult, ContentBlock, Tool};
+use rmcp::model::{CallToolResult, ContentBlock, Tool, ToolAnnotations};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -286,6 +286,34 @@ pub struct GetAttachmentInput {
     pub max_length: Option<usize>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveAttachmentInput {
+    /// Email address of the connected account to use; defaults to the default account
+    #[serde(default)]
+    pub account: Option<String>,
+    /// Id of the email holding the attachment
+    pub email_id: String,
+    /// Attachment id as listed by get_email
+    pub attachment_id: String,
+}
+
+/// archive_attachment, offered only when an archive is configured.
+pub fn archive_tool() -> Tool {
+    tool::<ArchiveAttachmentInput>(
+        "archive_attachment",
+        format!(
+            "Keep an attachment (email_id and attachment_id from get_email) as an original in the archive, such as an invoice or a receipt. The file is copied on the server, not through the assistant, and kept under the SHA-256 of its bytes: archiving the same file again keeps one copy. Returns `original`, its address (s3://bucket/<sha256>.<ext>), to give to whatever records it, with its hash, size, name and type. At most {} MB.{UNTRUSTED}",
+            crate::archive::MAX_BYTES >> 20
+        ),
+        ToolAnnotations::with_title("Archive attachment")
+            .read_only(false)
+            .destructive(false)
+            .idempotent(true)
+            .open_world(true),
+    )
+}
+
 /// Parses YYYY-MM-DD, YYYY-MM-DDTHH:MM:SS (UTC) or RFC 3339.
 pub fn parse_date(s: &str) -> anyhow::Result<DateTime<Utc>> {
     if let Ok(t) = DateTime::parse_from_rfc3339(s) {
@@ -549,6 +577,55 @@ impl MailServer {
         let att = m.attachment(&input.email_id, &input.attachment_id).await?;
         self.blob_result(d, &m.acct, &m.id, &att, input.max_length)
             .await
+    }
+
+    pub(super) async fn archive_attachment(
+        &self,
+        d: &mut Dialog<'_>,
+        input: ArchiveAttachmentInput,
+    ) -> Result<CallToolResult, Stop> {
+        use sha2::{Digest, Sha256};
+        let archive = self
+            .inner
+            .archive
+            .clone()
+            .ok_or_else(|| Stop::msg("no archive is configured"))?;
+        let m = self.mail(d, input.account.as_deref()).await?;
+        let att = m.attachment(&input.email_id, &input.attachment_id).await?;
+        let max = crate::archive::MAX_BYTES;
+        let too_large = || {
+            Stop::msg(format!(
+                "{} is larger than the archive takes ({} MB); nothing was archived",
+                att.name,
+                max >> 20
+            ))
+        };
+        if att.size > max {
+            return Err(too_large());
+        }
+        // download_bytes reads one byte past its limit, so a file the server
+        // undercounted shows as too large rather than as a truncated original.
+        let data = m
+            .acct
+            .client
+            .download_bytes(&m.id, &att.id, &att.name, &att.content_type, max as usize)
+            .await?;
+        if data.len() as u64 > max {
+            return Err(too_large());
+        }
+        let sha = hex::encode(Sha256::digest(&data));
+        let key = crate::archive::key_for(&sha, &att.name, &att.content_type);
+        let size = data.len();
+        archive
+            .put(&key, data, &media_type(&att.content_type))
+            .await?;
+        json(&json!({
+            "original": archive.uri(&key),
+            "sha256": sha,
+            "size": size,
+            "name": att.name,
+            "type": att.content_type,
+        }))
     }
 
     /// A blob as a tool result: text inline (cut to max_length), images as images, other or
