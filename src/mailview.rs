@@ -308,16 +308,30 @@ pub fn body_text(e: &Email) -> (String, bool, bool) {
 }
 
 /// Renders HTML as plain text without executing anything.
+///
+/// Tables are read one cell to a line. Email lays out its pages with nested
+/// tables, and drawn as a grid they came out as box drawing, with every row
+/// padded to the widest cell in its column. A booking confirmation was then
+/// mostly borders and spaces. Runs of blank lines, which spacer cells leave,
+/// are kept to one.
 pub fn html_to_text(html: &str) -> String {
     let text = html2text::config::plain_no_decorate()
         .link_footnotes(false)
+        .raw_mode(true)
         .allow_width_overflow()
         .string_from_read(html.as_bytes(), 1_000_000)
         .unwrap_or_default();
-    text.lines()
-        .map(str::trim_end)
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut lines: Vec<&str> = Vec::new();
+    for line in text.lines().map(str::trim_end) {
+        if line.is_empty() && lines.last().is_none_or(|last| last.is_empty()) {
+            continue;
+        }
+        lines.push(line);
+    }
+    while lines.last().is_some_and(|last| last.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
 }
 
 /// Cuts s to at most `max` characters; 0 means no limit.
@@ -358,6 +372,66 @@ mod tests {
         assert_eq!(truncate("héllo", 2), ("hé", true));
         assert_eq!(truncate("héllo", 5), ("héllo", false));
         assert_eq!(truncate("héllo", 0), ("héllo", false));
+    }
+
+    /// A booking email laid out with nested tables, as airlines and shops
+    /// send them. The data is made up.
+    const LAYOUT_TABLES: &str = r#"<html><body>
+<table width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td align="center">
+  <table width="600" cellpadding="0" cellspacing="0" border="0">
+    <tr><td><img src="https://example.com/logo.png" alt="Airline"></td>
+        <td align="right">Booking reference: ABC123</td></tr>
+    <tr><td colspan="2">
+      <table width="100%" cellpadding="8" border="0">
+        <tr><td><b>Flight</b></td><td><b>Departure</b></td><td><b>Arrival</b></td></tr>
+        <tr><td>XY 601</td><td>Bergen 2027-01-14 07:00</td><td>Oslo 2027-01-14 07:55</td></tr>
+        <tr><td>XY 4401</td><td>Oslo 2027-01-14 09:10</td><td>Stockholm 2027-01-14 10:15</td></tr>
+      </table>
+    </td></tr>
+    <tr><td colspan="2"><p>Passenger: Jane Doe</p></td></tr>
+  </table>
+</td></tr></table>
+</body></html>"#;
+
+    #[test]
+    fn layout_tables_render_as_text() {
+        let text = html_to_text(LAYOUT_TABLES);
+        for want in [
+            "Booking reference: ABC123",
+            "XY 601",
+            "Bergen 2027-01-14 07:00",
+            "Stockholm 2027-01-14 10:15",
+            "Passenger: Jane Doe",
+        ] {
+            assert!(text.lines().any(|l| l.trim() == want), "{want:?} in {text}");
+        }
+        assert!(
+            !text.chars().any(|c| ('\u{2500}'..='\u{257f}').contains(&c)),
+            "no box drawing: {text}"
+        );
+        assert!(!text.contains("\n\n\n"), "{text}");
+    }
+
+    /// Laid out as a grid, every row is padded to the widest cell in its
+    /// column, so a paragraph in one row tripled the size of the table.
+    #[test]
+    fn a_wide_cell_does_not_pad_the_rows_below_it() {
+        let para = "Thank you for flying with us. ".repeat(60);
+        let html = format!(
+            "<table><tr><td><p>{para}</p></td><td></td></tr>\
+             <tr><td>Gate</td><td>B12</td></tr>\
+             <tr><td>&nbsp;</td><td height=\"20\"></td></tr>\
+             <tr><td>Seat</td><td>14C</td></tr></table>"
+        );
+        let text = html_to_text(&html);
+        assert!(
+            text.chars().count() < para.len() + 100,
+            "{} chars for {} of text",
+            text.chars().count(),
+            para.len() + 13
+        );
+        assert!(text.contains("B12") && text.contains("14C"), "{text}");
+        assert!(!text.contains("\n\n\n"), "{text:?}");
     }
 
     #[test]
