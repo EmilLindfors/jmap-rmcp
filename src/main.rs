@@ -169,6 +169,7 @@ async fn serve(g: &Global, args: ServeArgs) -> anyhow::Result<()> {
         backend: backend.clone(),
         send_enabled: g.enable_send,
         archive: archive(g)?,
+        files_url: g.files_url()?,
         mode,
         state_key: keys.key("mrtr-request-state"),
         default_user: None,
@@ -219,6 +220,7 @@ async fn stdio(g: &Global, args: StaticArgs) -> anyhow::Result<()> {
         backend: b,
         send_enabled: g.enable_send,
         archive: archive(g)?,
+        files_url: g.files_url()?,
         mode: "stdio",
         state_key: keys.key("mrtr-request-state"),
         default_user: Some(UserCtx {

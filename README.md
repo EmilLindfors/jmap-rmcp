@@ -77,9 +77,16 @@ File storage (when the server offers JMAP FileNode, as Stalwart does; the same f
 | `list_files` | A folder by path (`Documents/Receipts`), with types, sizes and dates |
 | `search_files` | By name (substring or `*` pattern) and/or text in names and contents, within a folder or of one media type |
 | `get_file` | Text inline, images as images, a PDF as its text (a scan as the file itself), other files as a short-lived signed link |
-| `save_attachment_to_drive` | Copies an email attachment into a folder on the server (the bytes never pass through the assistant), creating the folder if needed. A file of the same name is never overwritten: one of the same size counts as already saved, otherwise the call fails unless `on_conflict` is `rename` |
+| `save_attachment_to_drive` | Copies an email attachment into a folder on the server (the bytes never pass through the assistant), creating the folder if needed. A file of the same name is never overwritten: one of the same size counts as already saved, otherwise the call fails unless `on_conflict` is `rename`. With `storage`, it goes to a shared storage |
 | `create_drive_folder`, `move_file` | Organize files and folders |
 | `delete_file` | Delete a file, or a folder (non-empty only with `recursive`), after confirmation |
+
+`storage` on any of these tools names the file storage of a group, or of someone who shares theirs;
+`list_files` lists the ones the user can open as `shared_storages`. What is saved there is open to
+everyone in the group. With `JMAP_MCP_FILES_URL` set, each file comes with a `link` a person can
+open in a browser, signing in with their own mail account. Stalwart serves files this way, but
+no folder listing, and it marks them with a `sandbox` policy: Safari before 18.4 does not load such a
+PDF (WebKit bug 284594).
 
 From an email:
 
@@ -353,6 +360,7 @@ Every flag has an environment variable.
 | `JMAP_MCP_S3_ENDPOINT`, `JMAP_MCP_S3_BUCKET` | `--s3-endpoint`, `--s3-bucket` | Offer `archive_attachment`, putting originals in this bucket. Plain `http://`, path-style: a store on loopback or a tailnet |
 | `JMAP_MCP_S3_ACCESS_KEY`, `JMAP_MCP_S3_SECRET_KEY` | `--s3-access-key`, `--s3-secret-key` | A key that may only put objects in the bucket. A file is kept under its hash, so putting it again writes the same bytes |
 | `JMAP_MCP_S3_REGION` | `--s3-region` | Region the requests are signed for, default `us-east-1` |
+| `JMAP_MCP_FILES_URL` | `--files-url` | Where the mail server serves files over WebDAV, e.g. `https://mail.example.com/dav/file` for Stalwart. File tools then return a link to each file |
 | `JMAP_MCP_STATELESS` | `--stateless` | No MCP sessions for pre-2026-07-28 clients (for load-balanced replicas) |
 | `JMAP_MCP_ALLOW_PRIVATE_NETWORKS` | `--allow-private-networks` | Allow mail servers on private/loopback addresses |
 | `JMAP_MCP_LOG_LEVEL` | `--log-level` | `info` by default; also takes a tracing filter |

@@ -217,6 +217,11 @@ impl Client {
             }
             using.push((*u).to_string());
         }
+        for u in req.using_if_offered.difference(&req.using) {
+            if s.capabilities.contains_key(*u) {
+                using.push((*u).to_string());
+            }
+        }
         let body = json!({ "using": using, "methodCalls": req.calls });
         let resp = self
             .send(
@@ -370,6 +375,8 @@ impl Client {
 #[derive(Default)]
 pub struct Request {
     using: BTreeSet<&'static str>,
+    /// Capabilities named only to a server that offers them.
+    using_if_offered: BTreeSet<&'static str>,
     calls: Vec<Value>,
 }
 
@@ -414,8 +421,12 @@ impl Request {
             "FileNode" => {
                 self.using.insert(CAP_FILENODE);
             }
-            // Blob/copy is core (RFC 8620); the others are RFC 9404.
-            "Blob" if method != "Blob/copy" => {
+            // Blob/copy is core (RFC 8620), but Stalwart refuses it unless the RFC 9404
+            // capability is named; the others are RFC 9404.
+            "Blob" if method == "Blob/copy" => {
+                self.using_if_offered.insert(CAP_BLOB);
+            }
+            "Blob" => {
                 self.using.insert(CAP_BLOB);
             }
             "AddressBook" | "ContactCard" => {

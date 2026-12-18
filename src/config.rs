@@ -3,9 +3,9 @@
 //! Every flag can also be set with an environment variable `JMAP_MCP_<FLAG>`, so a
 //! deployment of the Go original (`kOlapsis/jmap-mcp`) keeps working unchanged.
 
-use std::{collections::HashMap, net::IpAddr, path::PathBuf};
+use std::{collections::HashMap, net::IpAddr, path::PathBuf, sync::Arc};
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 
 use crate::netguard;
@@ -114,6 +114,10 @@ pub struct Global {
         hide_env_values = true
     )]
     pub s3_secret_key: Option<String>,
+    /// Where the mail server serves its file storage over WebDAV, such as
+    /// https://mail.example.com/dav/file for Stalwart. File tools then return a link to each file
+    #[arg(long, env = "JMAP_MCP_FILES_URL", global = true)]
+    pub files_url: Option<String>,
     /// Allow mail servers on private or loopback addresses (disables part of the SSRF protection)
     #[arg(long, env = "JMAP_MCP_ALLOW_PRIVATE_NETWORKS", global = true)]
     pub allow_private_networks: bool,
@@ -271,5 +275,43 @@ impl Global {
             insecure_tls: self.dev_insecure_tls,
             resolve,
         })
+    }
+
+    /// The base of the links to files; empty counts as unset.
+    pub fn files_url(&self) -> anyhow::Result<Option<Arc<str>>> {
+        files_url(self.files_url.as_deref())
+    }
+}
+
+fn files_url(v: Option<&str>) -> anyhow::Result<Option<Arc<str>>> {
+    let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let url: url::Url = v.parse().context("JMAP_MCP_FILES_URL is not a URL")?;
+    // People open the links with their mail password.
+    ensure!(
+        url.scheme() == "https" && url.query().is_none() && url.fragment().is_none(),
+        "JMAP_MCP_FILES_URL must be a plain https:// address, such as https://mail.example.com/dav/file"
+    );
+    Ok(Some(v.trim_end_matches('/').into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_urls() {
+        assert!(files_url(None).unwrap().is_none());
+        assert!(files_url(Some(" ")).unwrap().is_none());
+        assert_eq!(
+            files_url(Some("https://mail.example.test/dav/file/"))
+                .unwrap()
+                .as_deref(),
+            Some("https://mail.example.test/dav/file")
+        );
+        assert!(files_url(Some("http://mail.example.test/dav/file")).is_err());
+        assert!(files_url(Some("https://mail.example.test/dav/file?x=1")).is_err());
+        assert!(files_url(Some("mail.example.test")).is_err());
     }
 }

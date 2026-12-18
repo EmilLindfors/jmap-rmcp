@@ -81,6 +81,8 @@ pub struct Options {
     pub send_enabled: bool,
     /// Where archive_attachment puts originals; the tool is offered only with one.
     pub archive: Option<Arc<crate::archive::Archive>>,
+    /// Where the mail server serves files over WebDAV; file results carry links only with it.
+    pub files_url: Option<Arc<str>>,
     pub mode: &'static str,
     /// Key sealing the MRTR request state (derived from the master key).
     pub state_key: [u8; 32],
@@ -102,6 +104,7 @@ struct Inner {
     backend: Arc<dyn Backend>,
     send_enabled: bool,
     archive: Option<Arc<crate::archive::Archive>>,
+    files_url: Option<Arc<str>>,
     mode: &'static str,
     codec: RequestStateCodec,
     default_user: Option<UserCtx>,
@@ -120,7 +123,7 @@ To put a booking or invitation from an email into the calendar, or a vCard into 
 it reads .ics/.vcf attachments, and re-importing an updated or cancelled booking updates the same event. \
 When the email has no attachment, read it with get_email and call create_event or create_contact / update_contact.
 To keep a document from an email (receipt, warranty, invoice, school letter), call save_attachment_to_drive with a folder \
-such as Documents/Receipts/2026; search_files and get_file find and read it later (file tools appear when the server has file storage).
+such as Documents/Receipts/2026, and with a shared storage (list_files names them) when others should reach it; search_files and get_file find and read it later (file tools appear when the server has file storage).
 Times: give local times (YYYY-MM-DDTHH:MM) with an IANA time_zone such as Europe/Oslo, or a date for all-day events. \
 For flights, give the departure time in the departure zone and the arrival in end_time_zone.
 create_event and create_contact refuse likely duplicates; search first when unsure. \
@@ -149,6 +152,7 @@ impl MailServer {
                 backend: opts.backend,
                 send_enabled: opts.send_enabled,
                 archive: opts.archive,
+                files_url: opts.files_url,
                 mode: opts.mode,
                 codec: RequestStateCodec::try_new(opts.state_key.to_vec()).expect("32-byte key"),
                 default_user: opts.default_user,
