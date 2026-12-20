@@ -4,8 +4,11 @@
 //!
 //! Files and folders are addressed by path ("Documents/Receipts/2026/tv.pdf") or by id. Paths are
 //! resolved against the whole tree, read once per call.
+//!
+//! A group's file storage, or one another person shares, is an account of its own in the JMAP
+//! session. `storage` names it by its owner; without it the tools use the login's own storage.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use rmcp::model::{CallToolResult, Tool, ToolAnnotations};
 use schemars::JsonSchema;
@@ -20,7 +23,7 @@ use super::{
     read_only, tool,
 };
 use crate::{
-    jmap::{self, Request, set_errors, types::*},
+    jmap::{self, Request, path_escape, set_errors, types::*},
     mailview::Attachment,
 };
 
@@ -35,7 +38,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         tool::<ListFilesInput>(
             "list_files",
-            format!("List a folder of the file storage (the household drive, also reachable over WebDAV): sub-folders and files with type, size and modification time. path is like \"Documents/Receipts\"; empty for the top level.{UNTRUSTED_FILES}"),
+            format!("List a folder of the file storage (the household drive, also reachable over WebDAV): sub-folders and files with type, size and modification time. path is like \"Documents/Receipts\"; empty for the top level. shared_storages names the storages of groups and other people that the user can open too; give one as storage to use it.{UNTRUSTED_FILES}"),
             read_only("List files"),
         ),
         tool::<SearchFilesInput>(
@@ -50,7 +53,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool::<SaveAttachmentInput>(
             "save_attachment_to_drive",
-            "Save an email attachment (email_id and attachment_id from get_email) into a folder of the file storage, creating the folder if needed. The file is copied on the server, not through the assistant. An existing file with the same name is never overwritten: one with the same size is taken to be this attachment already saved; otherwise the call fails unless on_conflict is \"rename\", which saves it as \"name (2).ext\".".into(),
+            "Save an email attachment (email_id and attachment_id from get_email) into a folder of the file storage, creating the folder if needed. The file is copied on the server, not through the assistant. An existing file with the same name is never overwritten: one with the same size is taken to be this attachment already saved; otherwise the call fails unless on_conflict is \"rename\", which saves it as \"name (2).ext\". To keep it where others can open it, give a shared storage. link, when returned, opens the file in a browser for anyone who may read it and signs in.".into(),
             ToolAnnotations::with_title("Save attachment to drive").destructive(false),
         ),
         tool::<CreateDriveFolderInput>(
@@ -77,6 +80,9 @@ pub struct ListFilesInput {
     /// Email address of the connected account to use; defaults to the default account
     #[serde(default)]
     pub account: Option<String>,
+    /// Owner of a shared file storage to use instead of the account's own, as list_files names it in shared_storages
+    #[serde(default)]
+    pub storage: Option<String>,
     /// Folder path such as "Documents/Receipts"; empty or omitted for the top level
     #[serde(default)]
     pub path: Option<String>,
@@ -88,6 +94,9 @@ pub struct SearchFilesInput {
     /// Email address of the connected account to use; defaults to the default account
     #[serde(default)]
     pub account: Option<String>,
+    /// Owner of a shared file storage to use instead of the account's own, as list_files names it in shared_storages
+    #[serde(default)]
+    pub storage: Option<String>,
     /// Text to find in file names or contents
     #[serde(default)]
     pub text: Option<String>,
@@ -114,6 +123,9 @@ pub struct GetFileInput {
     /// Email address of the connected account to use; defaults to the default account
     #[serde(default)]
     pub account: Option<String>,
+    /// Owner of a shared file storage to use instead of the account's own, as list_files names it in shared_storages
+    #[serde(default)]
+    pub storage: Option<String>,
     /// File path, such as "Documents/Receipts/tv.pdf"
     #[serde(default)]
     pub path: Option<String>,
@@ -131,6 +143,9 @@ pub struct SaveAttachmentInput {
     /// Email address of the connected account to use; defaults to the default account
     #[serde(default)]
     pub account: Option<String>,
+    /// Owner of a shared file storage to use instead of the account's own, as list_files names it in shared_storages
+    #[serde(default)]
+    pub storage: Option<String>,
     /// Id of the email holding the attachment
     pub email_id: String,
     /// Attachment id as listed by get_email
@@ -151,6 +166,9 @@ pub struct CreateDriveFolderInput {
     /// Email address of the connected account to use; defaults to the default account
     #[serde(default)]
     pub account: Option<String>,
+    /// Owner of a shared file storage to use instead of the account's own, as list_files names it in shared_storages
+    #[serde(default)]
+    pub storage: Option<String>,
     /// Folder path, such as "Documents/Receipts/2026"
     pub path: String,
 }
@@ -161,6 +179,9 @@ pub struct MoveFileInput {
     /// Email address of the connected account to use; defaults to the default account
     #[serde(default)]
     pub account: Option<String>,
+    /// Owner of a shared file storage to use instead of the account's own, as list_files names it in shared_storages
+    #[serde(default)]
+    pub storage: Option<String>,
     /// Path of the file or folder to move
     #[serde(default)]
     pub path: Option<String>,
@@ -181,6 +202,9 @@ pub struct DeleteFileInput {
     /// Email address of the connected account to use; defaults to the default account
     #[serde(default)]
     pub account: Option<String>,
+    /// Owner of a shared file storage to use instead of the account's own, as list_files names it in shared_storages
+    #[serde(default)]
+    pub storage: Option<String>,
     /// Path of the file or folder to delete
     #[serde(default)]
     pub path: Option<String>,
@@ -426,9 +450,61 @@ impl Tree {
 struct Drive {
     acct: Account,
     id: String,
+    /// Whose storage it is, as the session names the account.
+    owner: String,
+    /// The other storages the login can open, by owner.
+    shared: Vec<String>,
+    /// Where the server serves files over WebDAV, if the operator said.
+    files_url: Option<Arc<str>>,
+}
+
+/// The account holding the file storage `wanted` names, out of `(account id, owner)` pairs.
+fn find_storage<'a>(
+    storages: &'a [(String, String)],
+    wanted: &str,
+) -> Result<&'a (String, String), Stop> {
+    storages
+        .iter()
+        .find(|(_, owner)| owner.eq_ignore_ascii_case(wanted))
+        .ok_or_else(|| {
+            let owners: Vec<&str> = storages.iter().map(|(_, o)| o.as_str()).collect();
+            Stop::msg(format!(
+                "unknown storage {wanted:?}; the storages this account can open: {}",
+                owners.join(", ")
+            ))
+        })
+}
+
+/// The WebDAV address of a file: the owner and each part of its path percent-encoded. "@" too,
+/// though a path may hold one: apps that find links in text can take the owner for an email address.
+fn file_link(files_url: &str, owner: &str, path: &str) -> String {
+    let mut link = files_url.trim_end_matches('/').to_string();
+    for seg in std::iter::once(owner).chain(path.split('/')) {
+        link.push('/');
+        link.push_str(&path_escape(seg).replace('@', "%40"));
+    }
+    link
 }
 
 impl Drive {
+    fn link(&self, path: &str) -> Option<String> {
+        self.files_url
+            .as_deref()
+            .map(|base| file_link(base, &self.owner, path))
+    }
+
+    /// What the assistant is shown of a file or folder. Only a file has a link: the server lists
+    /// no folder to a browser.
+    fn show(&self, tree: &Tree, n: &Node) -> Value {
+        let path = tree.path(&n.id);
+        let link = self.link(&path).filter(|_| !n.is_dir());
+        let mut v = n.view(path);
+        if let Some(link) = link {
+            v["link"] = link.into();
+        }
+        v
+    }
+
     async fn tree(&self) -> anyhow::Result<Tree> {
         let mut r = Request::new();
         let gid = r.invoke(
@@ -508,15 +584,52 @@ fn not_empty(s: &Option<String>) -> Option<&str> {
 }
 
 impl MailServer {
-    async fn drive(&self, d: &mut Dialog<'_>, name: Option<&str>) -> Result<Drive, Stop> {
+    async fn drive(
+        &self,
+        d: &mut Dialog<'_>,
+        name: Option<&str>,
+        storage: &Option<String>,
+    ) -> Result<Drive, Stop> {
         let acct = self.account(d, name).await?;
         if !acct.client.has_capability(jmap::CAP_FILENODE).await {
             return Err(Stop::msg(
                 "this account has no file storage (the server does not offer JMAP FileNode)",
             ));
         }
-        let id = acct.client.primary_account(jmap::CAP_FILENODE).await?;
-        Ok(Drive { acct, id })
+        let own = acct.client.primary_account(jmap::CAP_FILENODE).await?;
+        // Fresh, so that a storage shared a moment ago is there and one no longer shared is not.
+        // Stalwart can also list the account of someone who shares a calendar and no files; it
+        // refuses the calls made there.
+        let session = acct.client.fresh_session().await?;
+        let mut storages: Vec<(String, String)> = session
+            .accounts
+            .iter()
+            .filter(|(id, a)| {
+                **id == own || a.account_capabilities.contains_key(jmap::CAP_FILENODE)
+            })
+            .map(|(id, a)| (id.clone(), a.name.clone()))
+            .collect();
+        storages.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let (id, owner) = match not_empty(storage) {
+            Some(wanted) => find_storage(&storages, wanted)?.clone(),
+            None => {
+                let owner = storages.iter().find(|(id, _)| *id == own);
+                let owner = owner.map_or_else(|| acct.email.clone(), |(_, o)| o.clone());
+                (own.clone(), owner)
+            }
+        };
+        let shared = storages
+            .into_iter()
+            .filter(|(id, _)| *id != own)
+            .map(|(_, o)| o)
+            .collect();
+        Ok(Drive {
+            acct,
+            id,
+            owner,
+            shared,
+            files_url: self.inner.files_url.clone(),
+        })
     }
 
     pub(super) async fn list_files(
@@ -524,7 +637,9 @@ impl MailServer {
         d: &mut Dialog<'_>,
         input: ListFilesInput,
     ) -> Result<CallToolResult, Stop> {
-        let drive = self.drive(d, input.account.as_deref()).await?;
+        let drive = self
+            .drive(d, input.account.as_deref(), &input.storage)
+            .await?;
         let tree = drive.tree().await?;
         let path = input.path.unwrap_or_default();
         let folder = tree.folder(&path)?;
@@ -533,13 +648,17 @@ impl MailServer {
         let items: Vec<Value> = kids
             .into_iter()
             .take(MAX_LIST)
-            .map(|n| n.view(tree.path(&n.id)))
+            .map(|n| drive.show(&tree, n))
             .collect();
         let mut out = json!({
             "account": drive.acct.email,
+            "storage": drive.owner,
             "path": folder.map(|f| tree.path(&f.id)).unwrap_or_default(),
             "items": items,
         });
+        if !drive.shared.is_empty() {
+            out["shared_storages"] = json!(drive.shared);
+        }
         if total > MAX_LIST {
             out["more"] = (total - MAX_LIST).into();
         }
@@ -574,7 +693,9 @@ impl MailServer {
                 "give text, name or media_type to search for (list_files browses a folder)",
             ));
         }
-        let drive = self.drive(d, input.account.as_deref()).await?;
+        let drive = self
+            .drive(d, input.account.as_deref(), &input.storage)
+            .await?;
         let tree = drive.tree().await?;
         if let Some(f) = not_empty(&input.folder)
             && let Some(folder) = tree.folder(f)?
@@ -596,9 +717,9 @@ impl MailServer {
             .ids
             .iter()
             .filter_map(|id| tree.nodes.get(id))
-            .map(|n| n.view(tree.path(&n.id)))
+            .map(|n| drive.show(&tree, n))
             .collect();
-        let mut out = json!({"account": drive.acct.email, "files": items});
+        let mut out = json!({"account": drive.acct.email, "storage": drive.owner, "files": items});
         if let Some(t) = q.total
             && t as usize > items.len()
         {
@@ -612,7 +733,9 @@ impl MailServer {
         d: &mut Dialog<'_>,
         input: GetFileInput,
     ) -> Result<CallToolResult, Stop> {
-        let drive = self.drive(d, input.account.as_deref()).await?;
+        let drive = self
+            .drive(d, input.account.as_deref(), &input.storage)
+            .await?;
         let tree = drive.tree().await?;
         let n = tree.locate(input.id.as_deref(), input.path.as_deref())?;
         if n.is_dir() {
@@ -659,7 +782,7 @@ impl MailServer {
         };
         let m = self.mail(d, input.account.as_deref()).await?;
         let att = m.attachment(&input.email_id, &input.attachment_id).await?;
-        let drive = self.drive(d, Some(&m.acct.email)).await?;
+        let drive = self.drive(d, Some(&m.acct.email), &input.storage).await?;
         let base = clean_name(
             not_empty(&input.name)
                 .or(Some(att.name.as_str()).filter(|n| !n.is_empty()))
@@ -679,10 +802,15 @@ impl MailServer {
         let mut name = base.clone();
         if let Some(existing) = tree.child(parent.as_deref(), &base) {
             if !existing.is_dir() && existing.size == att.size {
-                return json(&json!({
+                let mut res = json!({
                     "already_saved": true, "path": in_folder(&base), "id": existing.id,
+                    "storage": drive.owner,
                     "note": "A file of this name and size is already there: it was not saved again.",
-                }));
+                });
+                if let Some(link) = drive.link(&in_folder(&base)) {
+                    res["link"] = link.into();
+                }
+                return json(&res);
             }
             if !rename {
                 return Err(Stop::msg(format!(
@@ -747,7 +875,12 @@ impl MailServer {
             .created("f")
             .map(|c| c.id.clone())
             .ok_or_else(|| Stop::msg("the server did not create the file"))?;
-        let mut res = json!({"saved": in_folder(&name), "id": id, "size": att.size});
+        let mut res = json!({
+            "saved": in_folder(&name), "id": id, "size": att.size, "storage": drive.owner,
+        });
+        if let Some(link) = drive.link(&in_folder(&name)) {
+            res["link"] = link.into();
+        }
         if !created_folders.is_empty() {
             res["created_folders"] = created_folders.into();
         }
@@ -765,7 +898,9 @@ impl MailServer {
         if segments(&input.path).is_empty() {
             return Err(Stop::msg("give the path of the folder to create"));
         }
-        let drive = self.drive(d, input.account.as_deref()).await?;
+        let drive = self
+            .drive(d, input.account.as_deref(), &input.storage)
+            .await?;
         let tree = drive.tree().await?;
         let (id, created) = drive.ensure_folder(&tree, &input.path).await?;
         json(&json!({
@@ -786,7 +921,9 @@ impl MailServer {
         if let Some(n) = new_name {
             check_name(n)?;
         }
-        let drive = self.drive(d, input.account.as_deref()).await?;
+        let drive = self
+            .drive(d, input.account.as_deref(), &input.storage)
+            .await?;
         let tree = drive.tree().await?;
         let n = tree.locate(input.id.as_deref(), input.path.as_deref())?;
         let from = tree.path(&n.id);
@@ -836,7 +973,9 @@ impl MailServer {
         d: &mut Dialog<'_>,
         input: DeleteFileInput,
     ) -> Result<CallToolResult, Stop> {
-        let drive = self.drive(d, input.account.as_deref()).await?;
+        let drive = self
+            .drive(d, input.account.as_deref(), &input.storage)
+            .await?;
         let tree = drive.tree().await?;
         let n = tree.locate(input.id.as_deref(), input.path.as_deref())?;
         let path = tree.path(&n.id);
@@ -861,7 +1000,7 @@ impl MailServer {
         };
         let msg = format!(
             "Delete {what} from the file storage of {}? This cannot be undone.",
-            drive.acct.email
+            drive.owner
         );
         d.confirm_or_arg("confirm_delete_file", &msg, input.confirm, "Deleting files")
             .await?;
@@ -931,6 +1070,32 @@ mod tests {
         assert!(t.is_within("f", "d") && !t.is_within("d", "f"));
         let top: Vec<&str> = t.children(None).iter().map(|n| n.name.as_str()).collect();
         assert_eq!(top, ["Documents", "notes.txt"]);
+    }
+
+    #[test]
+    fn storages() {
+        let all = [
+            ("b".to_string(), "anna@example.test".to_string()),
+            ("c".to_string(), "household@example.test".to_string()),
+        ];
+        assert_eq!(find_storage(&all, "Household@example.test").unwrap().0, "c");
+        let e = find_storage(&all, "c").unwrap_err().text();
+        assert!(
+            e.contains("unknown storage") && e.contains("household@example.test"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn links() {
+        assert_eq!(
+            file_link(
+                "https://mail.example.test/dav/file/",
+                "household@example.test",
+                "Tickets/Enköping 23 dec.pdf"
+            ),
+            "https://mail.example.test/dav/file/household%40example.test/Tickets/Enk%C3%B6ping%2023%20dec.pdf"
+        );
     }
 
     #[test]

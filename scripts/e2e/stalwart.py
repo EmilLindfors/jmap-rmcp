@@ -2,7 +2,7 @@
 """Start a disposable Stalwart, bootstrap it, create a user and seed messages. Prints JSON."""
 import base64, json, os, secrets, ssl, subprocess, sys, time, urllib.request
 
-IMAGE = "ghcr.io/stalwartlabs/stalwart:latest"
+IMAGE = os.environ.get("STALWART_IMAGE", "ghcr.io/stalwartlabs/stalwart:latest")
 NAME = "jmap-rmcp-test"
 HOST, DOMAIN = "mail.example.test", "example.test"
 ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
@@ -47,6 +47,9 @@ sh("docker", "restart", NAME)
 addr = wait(lambda: port("443"))
 base = "https://" + addr
 wait(lambda: opener.open(base + "/.well-known/oauth-authorization-server", timeout=5).read())
+# Test mail comes from domains whose DMARC policy it fails: as spam it would not be news to whats_new.
+jmap(base, admin_user, admin_pass, [["x:SpamSettings/set", {"update": {"singleton": {"enable": False}}}, "s"],
+                                    ["x:Action/set", {"create": {"r": {"@type": "ReloadSettings"}}}, "r"]])
 doms = jmap(base, admin_user, admin_pass, [["x:Domain/query", {}, "d"]])[0][1]["ids"]
 user, pw = "alice", secrets.token_urlsafe(12)
 r = jmap(base, admin_user, admin_pass, [["x:Account/set", {"create": {"u": {"@type": "User", "name": user, "domainId": doms[0],

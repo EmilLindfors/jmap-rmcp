@@ -356,6 +356,9 @@ impl MailServer {
         F: Fn() -> Fut,
         Fut: Future<Output = bool>,
     {
+        let backend = self.inner.backend.clone();
+        let withdrawn = super::withdrawn(&*backend, &user);
+        tokio::pin!(withdrawn);
         let (_watcher, mut rx) = self.inner.push.watch(&user.user_id, &acct);
         tracing::debug!(uri = %t.uri, account = %acct.email, "subscription started");
         let mut announced: BTreeSet<String> = BTreeSet::new();
@@ -364,11 +367,16 @@ impl MailServer {
             let check = self.peek_news(&user.user_id, &acct, &t.checkpoint, t.include.clone());
             let news = tokio::select! {
                 _ = stop.cancelled() => break,
+                _ = &mut withdrawn => break,
                 n = check => n,
             };
             match news {
                 Ok(n) => {
                     if !n.items.is_subset(&announced) {
+                        // The permission may have been withdrawn since the last check.
+                        if !super::still_allowed(&*backend, &user).await {
+                            break;
+                        }
                         tracing::debug!(uri = %t.uri, items = n.items.len(), "notifying");
                         if !notify().await {
                             break;
@@ -381,6 +389,7 @@ impl MailServer {
             }
             tokio::select! {
                 _ = stop.cancelled() => break,
+                _ = &mut withdrawn => break,
                 r = rx.recv() => if matches!(r, Err(broadcast::error::RecvError::Closed)) { break },
             }
             // Let a burst of changes settle, and keep notifications apart.

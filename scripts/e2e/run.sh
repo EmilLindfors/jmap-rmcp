@@ -29,7 +29,7 @@ dev=(--allow-private-networks --dev-insecure-tls --dev-resolve "mail.example.tes
 
 JMAP_MCP_DATA_DIR="$work/static" "$bin" serve --listen 127.0.0.1:8090 "${dev[@]}" \
   --jmap-server alice@example.test --jmap-username alice@example.test --jmap-password "$pw" \
-  --api-token test-token-0123456789abcdef > "$work/static.log" 2>&1 &
+  --files-url https://mail.example.test/dav/file --api-token test-token-0123456789abcdef > "$work/static.log" 2>&1 &
 for _ in $(seq 60); do docker exec jmap-rmcp-pg pg_isready -U mcp -d mcp -h 127.0.0.1 >/dev/null 2>&1 && break; sleep 0.5; done
 export JMAP_MCP_DATABASE_URL="postgres://mcp:mcppw@127.0.0.1:55432/mcp?sslmode=disable"
 key=$(openssl rand -base64 32)
@@ -47,9 +47,11 @@ if JMAP_MCP_MASTER_KEY=$(openssl rand -base64 32) "$bin" serve --listen 127.0.0.
 fi
 grep -q "master key is not the one" "$work/wrongkey.log"
 unset JMAP_MCP_DATABASE_URL
+# agent_test.py starts its own bridges, in a schema of their own.
+docker exec jmap-rmcp-pg psql -q -U mcp -d mcp -c 'CREATE SCHEMA agents'
 
 cd "$work"
-cp "$here/mcp.py" "$here/jm.py" .
+cp "$here/mcp.py" "$here/jm.py" "$here/fakes.py" .
 python3 "$here/tools_test.py"
 python3 "$here/mrtr_test.py"
 python3 "$here/oauth_test.py"
@@ -59,5 +61,7 @@ python3 "$here/filters_test.py"
 python3 "$here/drive_test.py"
 python3 "$here/pdf_test.py"
 python3 "$here/sharing_test.py"
+python3 "$here/shared_drive_test.py"  # after sharing_test, which starts with nothing shared
+BIN="$bin" python3 "$here/agent_test.py"
 python3 "$here/push_test.py"  # last: it restarts Stalwart
 echo "e2e: done"

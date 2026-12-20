@@ -431,23 +431,29 @@ impl Store {
         let rows = self
             .db
             .query(
-                "SELECT id, email, issuer, session_url, token, is_default FROM accounts WHERE user_id = $1 ORDER BY created_at, email",
+                "SELECT id, user_id, email, issuer, session_url, token, is_default FROM accounts WHERE user_id = $1 ORDER BY created_at, email",
                 params![user_id],
             )
             .await?;
+        self.read_accounts(rows)
+    }
+
+    /// Accounts from (id, user_id, email, issuer, session_url, token, is_default); those whose
+    /// token cannot be decrypted are skipped.
+    fn read_accounts(&self, rows: Vec<Row>) -> anyhow::Result<Vec<Account>> {
         let mut out = Vec::new();
         for r in rows {
             let id = r.text(0)?;
-            let Ok(token) = self.unseal(&format!("account:{id}"), &r.blob(4)?) else {
+            let Ok(token) = self.unseal(&format!("account:{id}"), &r.blob(5)?) else {
                 continue;
             };
             out.push(Account {
-                user_id: user_id.to_string(),
-                email: r.text(1)?,
-                issuer: r.text(2)?,
-                session_url: r.text(3)?,
+                user_id: r.text(1)?,
+                email: r.text(2)?,
+                issuer: r.text(3)?,
+                session_url: r.text(4)?,
                 token,
-                is_default: r.int(5)? != 0,
+                is_default: r.int(6)? != 0,
                 id,
             });
         }
@@ -521,6 +527,114 @@ impl Store {
         if n == 0 {
             return Err(StoreError::NotFound.into());
         }
+        Ok(())
+    }
+
+    // ----- agents allowed in a mailbox -----
+
+    /// The accounts with this address whose owner allowed the agent, at most one for each mail
+    /// server.
+    pub async fn agent_accounts(
+        &self,
+        agent_issuer: &str,
+        agent_subject: &str,
+        email: &str,
+    ) -> anyhow::Result<Vec<Account>> {
+        let rows = self
+            .db
+            .query(
+                "SELECT a.id, a.user_id, a.email, a.issuer, a.session_url, a.token, a.is_default
+                 FROM agent_permissions p JOIN accounts a ON a.id = p.account_id
+                 WHERE p.agent_issuer = $1 AND p.agent_subject = $2 AND p.email = $3",
+                params![agent_issuer, agent_subject, norm_email(email)],
+            )
+            .await?;
+        self.read_accounts(rows)
+    }
+
+    /// The subjects of the agents allowed in an account.
+    pub async fn allowed_agents(
+        &self,
+        agent_issuer: &str,
+        account_id: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        self.db
+            .query(
+                "SELECT agent_subject FROM agent_permissions WHERE agent_issuer = $1 AND account_id = $2",
+                params![agent_issuer, account_id],
+            )
+            .await?
+            .iter()
+            .map(|r| r.text(0))
+            .collect()
+    }
+
+    /// Allows an agent in an account. The address must be the one the mail server gave for it.
+    pub async fn allow_agent(
+        &self,
+        agent_issuer: &str,
+        agent_subject: &str,
+        mail_issuer: &str,
+        email: &str,
+        account_id: &str,
+    ) -> anyhow::Result<()> {
+        self.db
+            .exec(
+                "INSERT INTO agent_permissions (agent_issuer, agent_subject, mail_issuer, email, account_id, created_at) VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (agent_issuer, agent_subject, mail_issuer, email) DO UPDATE SET account_id = excluded.account_id, created_at = excluded.created_at",
+                params![
+                    agent_issuer,
+                    agent_subject,
+                    mail_issuer,
+                    norm_email(email),
+                    account_id,
+                    now()
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn withdraw_agent(
+        &self,
+        agent_issuer: &str,
+        agent_subject: &str,
+        account_id: &str,
+    ) -> anyhow::Result<()> {
+        self.db
+            .exec(
+                "DELETE FROM agent_permissions WHERE agent_issuer = $1 AND agent_subject = $2 AND account_id = $3",
+                params![agent_issuer, agent_subject, account_id],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Withdraws every agent from an account.
+    pub async fn withdraw_all_agents(&self, account_id: &str) -> anyhow::Result<()> {
+        self.db
+            .exec(
+                "DELETE FROM agent_permissions WHERE account_id = $1",
+                params![account_id],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The mail server just gave this address for this account. If it once belonged to another
+    /// account, what that one's owner allowed no longer holds for it.
+    pub async fn address_belongs_to(
+        &self,
+        mail_issuer: &str,
+        email: &str,
+        account_id: &str,
+    ) -> anyhow::Result<()> {
+        self.db
+            .exec(
+                "DELETE FROM agent_permissions WHERE mail_issuer = $1 AND email = $2 AND account_id <> $3",
+                params![mail_issuer, norm_email(email), account_id],
+            )
+            .await?;
         Ok(())
     }
 
@@ -876,6 +990,87 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(s.accounts(&u).await.unwrap()[0].token.access_token, "new");
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_permissions() {
+        const ID: &str = "https://id.example.com";
+        const MAIL: &str = "https://mail.example.com";
+        for (_d, s) in stores().await {
+            let mut ids = Vec::new();
+            for (issuer, sub, email) in [
+                (MAIL, "anna", "anna@example.com"),
+                (MAIL, "ben", "ben@example.com"),
+                ("https://other.example", "x", "anna@example.com"),
+            ] {
+                let user_id = s.upsert_user(issuer, sub).await.unwrap();
+                let a = Account {
+                    id: String::new(),
+                    user_id,
+                    email: email.into(),
+                    issuer: issuer.into(),
+                    session_url: format!("{issuer}/jmap/session"),
+                    token: MailToken::default(),
+                    is_default: false,
+                };
+                ids.push(s.save_account(&a).await.unwrap());
+            }
+            let [anna, ben, other] = &ids[..] else {
+                unreachable!()
+            };
+            let found = async |issuer: &str, agent: &str, email: &str| {
+                let a = s.agent_accounts(issuer, agent, email).await.unwrap();
+                a.into_iter().map(|a| a.id).collect::<Vec<_>>()
+            };
+            // Connecting a mailbox allows nothing.
+            assert!(found(ID, "a1", "anna@example.com").await.is_empty());
+            for _ in 0..2 {
+                s.allow_agent(ID, "a1", MAIL, "Anna@example.com", anna)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(found(ID, "a1", "ANNA@example.com").await, [anna.as_str()]);
+            assert!(found(ID, "a1", "ben@example.com").await.is_empty());
+            assert!(found(ID, "a2", "anna@example.com").await.is_empty());
+            assert!(
+                found("https://id2", "a1", "anna@example.com")
+                    .await
+                    .is_empty()
+            );
+            assert_eq!(s.allowed_agents(ID, anna).await.unwrap(), ["a1"]);
+            assert!(s.allowed_agents(ID, ben).await.unwrap().is_empty());
+
+            s.withdraw_agent(ID, "a1", ben).await.unwrap();
+            assert_eq!(found(ID, "a1", "anna@example.com").await.len(), 1);
+            s.withdraw_agent(ID, "a1", anna).await.unwrap();
+            assert!(found(ID, "a1", "anna@example.com").await.is_empty());
+
+            // The address passes to another account of the same mail server.
+            s.allow_agent(ID, "a1", MAIL, "anna@example.com", anna)
+                .await
+                .unwrap();
+            s.address_belongs_to("https://other.example", "anna@example.com", other)
+                .await
+                .unwrap();
+            assert_eq!(found(ID, "a1", "anna@example.com").await, [anna.as_str()]);
+            s.address_belongs_to(MAIL, "anna@example.com", anna)
+                .await
+                .unwrap();
+            assert_eq!(found(ID, "a1", "anna@example.com").await, [anna.as_str()]);
+            s.address_belongs_to(MAIL, "Anna@example.com", ben)
+                .await
+                .unwrap();
+            assert!(found(ID, "a1", "anna@example.com").await.is_empty());
+
+            s.allow_agent(ID, "a1", MAIL, "ben@example.com", ben)
+                .await
+                .unwrap();
+            s.allow_agent(ID, "a2", MAIL, "ben@example.com", ben)
+                .await
+                .unwrap();
+            s.withdraw_all_agents(ben).await.unwrap();
+            assert!(s.allowed_agents(ID, ben).await.unwrap().is_empty());
         }
     }
 

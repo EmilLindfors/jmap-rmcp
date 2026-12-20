@@ -23,8 +23,9 @@ pub struct Options {
     pub allow_http: bool,
     /// Skip TLS verification (development only).
     pub insecure_tls: bool,
-    /// Host name to address overrides (development only); they bypass the address check.
-    pub resolve: HashMap<String, IpAddr>,
+    /// Host name to address overrides (development only); they bypass the address check. A port
+    /// other than 0 is used for URLs that name none.
+    pub resolve: HashMap<String, SocketAddr>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -172,8 +173,8 @@ impl Resolve for GuardResolver {
         let host = name.as_str().trim_end_matches('.').to_ascii_lowercase();
         let opts = self.opts.clone();
         Box::pin(async move {
-            if let Some(ip) = opts.resolve.get(&host) {
-                let addrs: Addrs = Box::new(std::iter::once(SocketAddr::new(*ip, 0)));
+            if let Some(addr) = opts.resolve.get(&host) {
+                let addrs: Addrs = Box::new(std::iter::once(*addr));
                 return Ok(addrs);
             }
             let all: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();

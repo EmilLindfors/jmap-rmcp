@@ -14,14 +14,15 @@ An assistant can, for example, read an airline's booking email and put the fligh
 calendar (and move or cancel them when the schedule-change email arrives), or add a birthday to a
 contact with a yearly reminder.
 
-## Two ways to run it
+## Three ways to run it
 
 | Mode | Who signs in | When to use it |
 |---|---|---|
 | **OAuth bridge** (default) | Each user signs in with their own mail account on the mail server's login page. | A server for several people, or for clients like claude.ai that expect OAuth. No mail password ever reaches the bridge or the assistant. |
+| **OAuth bridge with agents** | As above, and an agent signs in as itself, with a service account at your OpenID Connect provider. Each person allows it on a page of the bridge. | An agent that runs unattended for several people. It holds no sign-in of theirs. See [Agents that sign in as themselves](#agents-that-sign-in-as-themselves). |
 | **Static credentials** | You configure one mailbox (a Stalwart app password or a JMAP token). MCP clients present a bearer token you choose. | A personal server for your own mailbox. The simplest setup. |
 
-Both modes serve MCP at `https://<your host>/mcp`.
+All of them serve MCP at `https://<your host>/mcp`.
 
 ## Tools
 
@@ -77,9 +78,16 @@ File storage (when the server offers JMAP FileNode, as Stalwart does; the same f
 | `list_files` | A folder by path (`Documents/Receipts`), with types, sizes and dates |
 | `search_files` | By name (substring or `*` pattern) and/or text in names and contents, within a folder or of one media type |
 | `get_file` | Text inline, images as images, a PDF as its text (a scan as the file itself), other files as a short-lived signed link |
-| `save_attachment_to_drive` | Copies an email attachment into a folder on the server (the bytes never pass through the assistant), creating the folder if needed. A file of the same name is never overwritten: one of the same size counts as already saved, otherwise the call fails unless `on_conflict` is `rename` |
+| `save_attachment_to_drive` | Copies an email attachment into a folder on the server (the bytes never pass through the assistant), creating the folder if needed. A file of the same name is never overwritten: one of the same size counts as already saved, otherwise the call fails unless `on_conflict` is `rename`. With `storage`, it goes to a shared storage |
 | `create_drive_folder`, `move_file` | Organize files and folders |
 | `delete_file` | Delete a file, or a folder (non-empty only with `recursive`), after confirmation |
+
+`storage` on any of these tools names the file storage of a group, or of someone who shares theirs;
+`list_files` lists the ones the user can open as `shared_storages`. What is saved there is open to
+everyone in the group. With `JMAP_MCP_FILES_URL` set, each file comes with a `link` a person can
+open in a browser, signing in with their own mail account. Stalwart serves files this way, but
+no folder listing, and it marks them with a `sandbox` policy: Safari before 18.4 does not load such a
+PDF (WebKit bug 284594).
 
 From an email:
 
@@ -251,6 +259,99 @@ URI `https://mcp.example.com/callback`. Then enter that client at `https://mcp.e
 The user name is anything; the password is printed by `jmap-rmcp admin-token`, or by
 `docker exec jmap-rmcp jmap-rmcp admin-token`.
 
+## Agents that sign in as themselves
+
+An assistant acts for the person who signed it in. An agent that runs unattended for several people
+would have to keep a refresh token for each of them, and losing one signs that person out. Instead
+it can present an access token of its own, from an OpenID Connect provider, and name in each request
+the person it works for. Set this on the OAuth bridge:
+
+```sh
+JMAP_MCP_AGENT_ISSUER=https://id.example.com/realms/home        # exactly as the provider names itself
+JMAP_MCP_AGENT_AUDIENCE=https://mcp.example.com/mcp             # the audience its tokens must carry
+JMAP_MCP_AGENTS="Household helper=8c1f0a52-…"                   # name=subject, comma-separated
+JMAP_MCP_AGENT_MAIL_ISSUERS=https://mail.example.com            # mail servers agents may be used with
+```
+
+1. **A person allows the agent.** They open `https://mcp.example.com/connect`, sign in at their mail
+   server and tick the agents they allow, shown by the names in `JMAP_MCP_AGENTS`. No assistant is
+   involved, and having connected one allows no agent. The same page withdraws the permission.
+2. **The agent calls `/mcp`** with its access token and the address of the mailbox:
+
+   ```http
+   Authorization: Bearer <access token>
+   Jmap-Mcp-Mailbox: anna@example.com
+   ```
+
+   It then has that mailbox alone, with the tools an assistant has, whatever else the person
+   connected.
+
+- **Refusals.** Without the header, or when the mailbox is unknown or has not allowed this agent, the
+  answer is the same `403`, so an agent cannot find out who is connected. The log says which it was.
+  A token that does not count gets `401`.
+- **How long it lasts.** Until the person withdraws it, or until the mail server no longer renews
+  their sign-in (after a changed password, for example); then they allow the agent again on the page.
+  After a withdrawal the next call is refused, and open subscriptions and streams end within seconds.
+- **Sessions.** An MCP session belongs to the agent and mailbox that opened it: use one for each
+  person. A request in it that names another gets `404`, as for a session that ended.
+- **Mail issuers.** A mailbox's address comes from its mail server, and anyone can connect a server
+  that gives any address. Only those in `JMAP_MCP_AGENT_MAIL_ISSUERS` are believed. The issuer is the
+  `issuer` in `https://<mail server>/.well-known/oauth-authorization-server`.
+- **Confirmations** are answered by the agent, as nobody else is there. Leave out `--enable-send` if
+  agents should not send mail.
+- An agent that two people allowed can name either. Keeping them apart is up to the agent.
+- A subscription may outlive the access token that opened it. To cut an agent off at once, remove it
+  from `JMAP_MCP_AGENTS` and restart.
+
+**Providers.** The token must be a signed JWT that names its key (`kid`), carries the audience and the
+subject, and is marked as an access token: by the header type `at+jwt` (RFC 9068), or by the claim
+`typ: "Bearer"` that Keycloak adds. ID tokens are refused, and so are tokens without a mark, which
+cannot be told from ID tokens.
+
+| Provider | What a service account needs |
+|---|---|
+| Keycloak | Works with the default token type. Add an audience mapper for `JMAP_MCP_AGENT_AUDIENCE`, and keep the `basic` client scope, which adds `sub`. The subject is the id of the client's service account user |
+| Kanidm | A service account and the token exchange grant, [as below](#an-agent-with-kanidm). Tokens of the client credentials grant are encrypted and do not work |
+| Auth0 | The RFC 9068 token profile on the API. The subject ends in `@clients` |
+| Authelia | Signed JWT access tokens on the client (`access_token_signed_response_alg`) |
+| Authentik | Not supported: its access tokens have no such mark |
+
+The token of Kanidm 1.12.4 was tried. For the others, the table follows their documentation and
+source code; the automated tests use a small issuer of their own.
+
+The provider may be on a private network: the guard against private addresses is for mail servers.
+
+### An agent with Kanidm
+
+In Kanidm the issuer and the audience belong to an OAuth2 client, so one client serves all agents and
+each agent is a service account:
+
+```sh
+kanidm system oauth2 create jmap-mcp "jmap-mcp agents" https://mcp.example.com
+kanidm group create jmap_agents
+kanidm system oauth2 update-scope-map jmap-mcp jmap_agents mail
+kanidm service-account create mail-agent "Mail agent" idm_admins
+kanidm group add-members jmap_agents mail-agent
+kanidm service-account get mail-agent                             # its uuid is the subject
+kanidm service-account api-token generate mail-agent "jmap-mcp"   # the agent keeps this
+```
+
+```sh
+JMAP_MCP_AGENT_ISSUER=https://idm.example.com/oauth2/openid/jmap-mcp
+JMAP_MCP_AGENT_AUDIENCE=jmap-mcp
+JMAP_MCP_AGENTS="Mail agent=<uuid>"
+```
+
+The agent exchanges its API token for an access token, which lasts 15 minutes. Leave out the client's
+secret, which Kanidm refuses here, and name a scope:
+
+```sh
+curl https://idm.example.com/oauth2/token -d client_id=jmap-mcp -d scope=mail \
+  --data-urlencode grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
+  --data-urlencode subject_token_type=urn:ietf:params:oauth:token-type:access_token \
+  --data-urlencode "subject_token=$KANIDM_API_TOKEN"
+```
+
 ## Connecting assistants
 
 **claude.ai / Claude Desktop (custom connector):**
@@ -353,9 +454,14 @@ Every flag has an environment variable.
 | `JMAP_MCP_S3_ENDPOINT`, `JMAP_MCP_S3_BUCKET` | `--s3-endpoint`, `--s3-bucket` | Offer `archive_attachment`, putting originals in this bucket. Plain `http://`, path-style: a store on loopback or a tailnet |
 | `JMAP_MCP_S3_ACCESS_KEY`, `JMAP_MCP_S3_SECRET_KEY` | `--s3-access-key`, `--s3-secret-key` | A key that may only put objects in the bucket. A file is kept under its hash, so putting it again writes the same bytes |
 | `JMAP_MCP_S3_REGION` | `--s3-region` | Region the requests are signed for, default `us-east-1` |
+| `JMAP_MCP_FILES_URL` | `--files-url` | Where the mail server serves files over WebDAV, e.g. `https://mail.example.com/dav/file` for Stalwart. File tools then return a link to each file |
 | `JMAP_MCP_STATELESS` | `--stateless` | No MCP sessions for pre-2026-07-28 clients (for load-balanced replicas) |
 | `JMAP_MCP_ALLOW_PRIVATE_NETWORKS` | `--allow-private-networks` | Allow mail servers on private/loopback addresses |
 | `JMAP_MCP_LOG_LEVEL` | `--log-level` | `info` by default; also takes a tracing filter |
+| `JMAP_MCP_AGENT_ISSUER` | `--agent-issuer` | OpenID Connect issuer of the agents that sign in as themselves. The four agent settings go together |
+| `JMAP_MCP_AGENT_AUDIENCE` | `--agent-audience` | Audience an agent's token must carry |
+| `JMAP_MCP_AGENTS` | `--agents` | The agents, as comma-separated `name=subject` |
+| `JMAP_MCP_AGENT_MAIL_ISSUERS` | `--agent-mail-issuers` | Issuers of the mail servers agents may be used with, comma-separated |
 | `JMAP_MCP_JMAP_SERVER` | `--jmap-server` | Static mode: email address or session URL |
 | `JMAP_MCP_JMAP_USERNAME` / `JMAP_MCP_JMAP_PASSWORD` | | Static mode: Basic authentication (use an app password) |
 | `JMAP_MCP_JMAP_TOKEN` | `--jmap-token` | Static mode: bearer token instead |
@@ -372,6 +478,9 @@ Commands: `serve`, `stdio`, `admin-token`, `healthcheck`.
   Only hashes of tokens are stored.
 - **Mail-server leg:** ID tokens are checked for nonce, issuer and audience. A sign-in cookie binds
   the callback to the browser that started it.
+- **Agents:** an agent's token is checked for signature (asymmetric algorithms only, against the
+  issuer's published keys), issuer, audience, expiry, subject and type. A permission holds for one
+  agent, one address and one mail server.
 - **Stored secrets:** mail-server tokens are encrypted with AES-256-GCM, using keys derived from
   the master key (`master.key`, mode 0600, or `JMAP_MCP_MASTER_KEY`), so a copy of the database
   alone reveals no token. Back up the data directory or the database, and keep the key private.
@@ -402,6 +511,9 @@ instances sharing PostgreSQL. It runs the following against both modes:
 - the 2026-07-28 `input_required` flow;
 - the complete OAuth flow through Stalwart's login, a token issued by one bridge instance used on
   the other, and an instance with another master key refusing the database;
+- an agent that signs in as itself, with a small issuer and two mail servers of the test's own:
+  allowing it on the page, two people kept apart, every refusal, withdrawal, and a restart after the
+  mail server rotated its tokens;
 - the calendar and contact flow: importing an airline booking, its schedule change and its
   cancellation, an inline invitation and a vCard; creating events and contacts; birthdays;
 - `whats_new`: new mail without drafts and sent mail, redelivery until `mark_handled`, paging, a

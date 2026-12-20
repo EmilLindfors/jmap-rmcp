@@ -132,6 +132,12 @@ impl Client {
         Ok(self.http.execute(req).await?)
     }
 
+    /// Whether the credentials can be used, refreshing them if they expired. Sends the mail
+    /// server nothing else.
+    pub async fn check_credentials(&self) -> anyhow::Result<()> {
+        self.creds.authorization().await.map(drop)
+    }
+
     /// Returns the cached JMAP session, fetching it on first use.
     pub async fn session(&self) -> anyhow::Result<Arc<Session>> {
         if let Some(s) = self.session.lock().unwrap().clone() {
@@ -216,6 +222,11 @@ impl Client {
                 return Err(anyhow!("jmap: the server does not support {u}"));
             }
             using.push((*u).to_string());
+        }
+        for u in req.using_if_offered.difference(&req.using) {
+            if s.capabilities.contains_key(*u) {
+                using.push((*u).to_string());
+            }
         }
         let body = json!({ "using": using, "methodCalls": req.calls });
         let resp = self
@@ -370,6 +381,8 @@ impl Client {
 #[derive(Default)]
 pub struct Request {
     using: BTreeSet<&'static str>,
+    /// Capabilities named only to a server that offers them.
+    using_if_offered: BTreeSet<&'static str>,
     calls: Vec<Value>,
 }
 
@@ -414,8 +427,12 @@ impl Request {
             "FileNode" => {
                 self.using.insert(CAP_FILENODE);
             }
-            // Blob/copy is core (RFC 8620); the others are RFC 9404.
-            "Blob" if method != "Blob/copy" => {
+            // Blob/copy is core (RFC 8620), but Stalwart refuses it unless the RFC 9404
+            // capability is named; the others are RFC 9404.
+            "Blob" if method == "Blob/copy" => {
+                self.using_if_offered.insert(CAP_BLOB);
+            }
+            "Blob" => {
                 self.using.insert(CAP_BLOB);
             }
             "AddressBook" | "ContactCard" => {
