@@ -14,14 +14,15 @@ An assistant can, for example, read an airline's booking email and put the fligh
 calendar (and move or cancel them when the schedule-change email arrives), or add a birthday to a
 contact with a yearly reminder.
 
-## Two ways to run it
+## Three ways to run it
 
 | Mode | Who signs in | When to use it |
 |---|---|---|
 | **OAuth bridge** (default) | Each user signs in with their own mail account on the mail server's login page. | A server for several people, or for clients like claude.ai that expect OAuth. No mail password ever reaches the bridge or the assistant. |
+| **OAuth bridge with agents** | As above, and an agent signs in as itself, with a service account at your OpenID Connect provider. Each person allows it on a page of the bridge. | An agent that runs unattended for several people. It holds no sign-in of theirs. See [Agents that sign in as themselves](#agents-that-sign-in-as-themselves). |
 | **Static credentials** | You configure one mailbox (a Stalwart app password or a JMAP token). MCP clients present a bearer token you choose. | A personal server for your own mailbox. The simplest setup. |
 
-Both modes serve MCP at `https://<your host>/mcp`.
+All of them serve MCP at `https://<your host>/mcp`.
 
 ## Tools
 
@@ -258,6 +259,66 @@ URI `https://mcp.example.com/callback`. Then enter that client at `https://mcp.e
 The user name is anything; the password is printed by `jmap-rmcp admin-token`, or by
 `docker exec jmap-rmcp jmap-rmcp admin-token`.
 
+## Agents that sign in as themselves
+
+An assistant acts for the person who signed it in. An agent that runs unattended for several people
+would have to keep a refresh token for each of them, and losing one signs that person out. Instead
+it can present an access token of its own, from an OpenID Connect provider, and name in each request
+the person it works for. Set this on the OAuth bridge:
+
+```sh
+JMAP_MCP_AGENT_ISSUER=https://id.example.com/realms/home        # exactly as the provider names itself
+JMAP_MCP_AGENT_AUDIENCE=https://mcp.example.com/mcp             # the audience its tokens must carry
+JMAP_MCP_AGENTS="Household helper=8c1f0a52-…"                   # name=subject, comma-separated
+JMAP_MCP_AGENT_MAIL_ISSUERS=https://mail.example.com            # mail servers agents may be used with
+```
+
+1. **A person allows the agent.** They open `https://mcp.example.com/connect`, sign in at their mail
+   server and tick the agents they allow, shown by the names in `JMAP_MCP_AGENTS`. No assistant is
+   involved, and having connected one allows no agent. The same page withdraws the permission.
+2. **The agent calls `/mcp`** with its access token and the address of the mailbox:
+
+   ```http
+   Authorization: Bearer <access token>
+   Jmap-Mcp-Mailbox: anna@example.com
+   ```
+
+   It then has that mailbox alone, with the tools an assistant has, whatever else the person
+   connected.
+
+- **Refusals.** Without the header, or when the mailbox is unknown or has not allowed this agent, the
+  answer is the same `403`, so an agent cannot find out who is connected. The log says which it was.
+  A token that does not count gets `401`.
+- **How long it lasts.** Until the person withdraws it, or until the mail server no longer renews
+  their sign-in (after a changed password, for example); then they allow the agent again on the page.
+  After a withdrawal the next call is refused, and open subscriptions and streams end within seconds.
+- **Sessions.** An MCP session belongs to the agent and mailbox that opened it: use one for each
+  person. A request in it that names another gets `404`, as for a session that ended.
+- **Mail issuers.** A mailbox's address comes from its mail server, and anyone can connect a server
+  that gives any address. Only those in `JMAP_MCP_AGENT_MAIL_ISSUERS` are believed. The issuer is the
+  `issuer` in `https://<mail server>/.well-known/oauth-authorization-server`.
+- **Confirmations** are answered by the agent, as nobody else is there. Leave out `--enable-send` if
+  agents should not send mail.
+- An agent that two people allowed can name either. Keeping them apart is up to the agent.
+- A subscription may outlive the access token that opened it. To cut an agent off at once, remove it
+  from `JMAP_MCP_AGENTS` and restart.
+
+**Providers.** The token must be a signed JWT that names its key (`kid`), carries the audience and the
+subject, and is marked as an access token: by the header type `at+jwt` (RFC 9068), or by the claim
+`typ: "Bearer"` that Keycloak adds. ID tokens are refused, and so are tokens without a mark, which
+cannot be told from ID tokens.
+
+| Provider | What a service account needs |
+|---|---|
+| Keycloak | Works with the default token type. Add an audience mapper for `JMAP_MCP_AGENT_AUDIENCE`, and keep the `basic` client scope, which adds `sub`. The subject is the id of the client's service account user |
+| Kanidm | Access tokens in the RFC 9068 format, which depends on the client and the version |
+| Auth0 | The RFC 9068 token profile on the API. The subject ends in `@clients` |
+| Authelia | Signed JWT access tokens on the client (`access_token_signed_response_alg`) |
+| Authentik | Not supported: its access tokens have no such mark |
+
+This was tested with a small issuer of our own, not yet with these providers; the table follows
+their documentation and source code.
+
 ## Connecting assistants
 
 **claude.ai / Claude Desktop (custom connector):**
@@ -364,6 +425,10 @@ Every flag has an environment variable.
 | `JMAP_MCP_STATELESS` | `--stateless` | No MCP sessions for pre-2026-07-28 clients (for load-balanced replicas) |
 | `JMAP_MCP_ALLOW_PRIVATE_NETWORKS` | `--allow-private-networks` | Allow mail servers on private/loopback addresses |
 | `JMAP_MCP_LOG_LEVEL` | `--log-level` | `info` by default; also takes a tracing filter |
+| `JMAP_MCP_AGENT_ISSUER` | `--agent-issuer` | OpenID Connect issuer of the agents that sign in as themselves. The four agent settings go together |
+| `JMAP_MCP_AGENT_AUDIENCE` | `--agent-audience` | Audience an agent's token must carry |
+| `JMAP_MCP_AGENTS` | `--agents` | The agents, as comma-separated `name=subject` |
+| `JMAP_MCP_AGENT_MAIL_ISSUERS` | `--agent-mail-issuers` | Issuers of the mail servers agents may be used with, comma-separated |
 | `JMAP_MCP_JMAP_SERVER` | `--jmap-server` | Static mode: email address or session URL |
 | `JMAP_MCP_JMAP_USERNAME` / `JMAP_MCP_JMAP_PASSWORD` | | Static mode: Basic authentication (use an app password) |
 | `JMAP_MCP_JMAP_TOKEN` | `--jmap-token` | Static mode: bearer token instead |
@@ -380,6 +445,9 @@ Commands: `serve`, `stdio`, `admin-token`, `healthcheck`.
   Only hashes of tokens are stored.
 - **Mail-server leg:** ID tokens are checked for nonce, issuer and audience. A sign-in cookie binds
   the callback to the browser that started it.
+- **Agents:** an agent's token is checked for signature (asymmetric algorithms only, against the
+  issuer's published keys), issuer, audience, expiry, subject and type. A permission holds for one
+  agent, one address and one mail server.
 - **Stored secrets:** mail-server tokens are encrypted with AES-256-GCM, using keys derived from
   the master key (`master.key`, mode 0600, or `JMAP_MCP_MASTER_KEY`), so a copy of the database
   alone reveals no token. Back up the data directory or the database, and keep the key private.
@@ -410,6 +478,9 @@ instances sharing PostgreSQL. It runs the following against both modes:
 - the 2026-07-28 `input_required` flow;
 - the complete OAuth flow through Stalwart's login, a token issued by one bridge instance used on
   the other, and an instance with another master key refusing the database;
+- an agent that signs in as itself, with a small issuer and two mail servers of the test's own:
+  allowing it on the page, two people kept apart, every refusal, withdrawal, and a restart after the
+  mail server rotated its tokens;
 - the calendar and contact flow: importing an airline booking, its schedule change and its
   cancellation, an inline invitation and a vCard; creating events and contacts; birthdays;
 - `whats_new`: new mail without drafts and sent mail, redelivery until `mark_handled`, paging, a

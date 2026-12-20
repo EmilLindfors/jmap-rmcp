@@ -3,12 +3,17 @@
 //! Every flag can also be set with an environment variable `JMAP_MCP_<FLAG>`, so a
 //! deployment of the Go original (`kOlapsis/jmap-mcp`) keeps working unchanged.
 
-use std::{collections::HashMap, net::IpAddr, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use anyhow::{Context, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 
-use crate::netguard;
+use crate::{agents, netguard};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -127,7 +132,7 @@ pub struct Global {
     /// Development only: skip TLS certificate verification of mail servers
     #[arg(long, env = "JMAP_MCP_DEV_INSECURE_TLS", global = true, hide = true)]
     pub dev_insecure_tls: bool,
-    /// Development only: comma-separated host=ip overrides for outbound connections
+    /// Development only: comma-separated host=ip or host=ip:port overrides for outbound connections
     #[arg(long, env = "JMAP_MCP_DEV_RESOLVE", global = true, hide = true)]
     pub dev_resolve: Option<String>,
 }
@@ -144,7 +149,89 @@ pub struct ServeArgs {
     #[arg(long, env = "JMAP_MCP_STATELESS")]
     pub stateless: bool,
     #[command(flatten)]
+    pub agents: AgentArgs,
+    #[command(flatten)]
     pub static_creds: StaticArgs,
+}
+
+/// Agents that sign in to the OAuth bridge as themselves. All four settings, or none.
+#[derive(Debug, Args, Clone, Default)]
+pub struct AgentArgs {
+    /// OpenID Connect issuer whose access tokens agents present on /mcp, exactly as it names itself
+    #[arg(long, env = "JMAP_MCP_AGENT_ISSUER")]
+    pub agent_issuer: Option<String>,
+    /// Audience an agent's token must carry, such as https://mcp.example.com/mcp
+    #[arg(long, env = "JMAP_MCP_AGENT_AUDIENCE")]
+    pub agent_audience: Option<String>,
+    /// The agents, as comma-separated name=subject: the name people see when they allow an agent,
+    /// and the "sub" claim of its tokens
+    #[arg(long, env = "JMAP_MCP_AGENTS")]
+    pub agents: Option<String>,
+    /// Comma-separated issuers of the mail servers agents may be used with
+    #[arg(long, env = "JMAP_MCP_AGENT_MAIL_ISSUERS")]
+    pub agent_mail_issuers: Option<String>,
+}
+
+impl AgentArgs {
+    /// The settings, or None when none is given.
+    pub fn config(&self) -> anyhow::Result<Option<agents::Config>> {
+        let get = |v: &Option<String>| {
+            let v = v.as_deref().unwrap_or_default().trim();
+            (!v.is_empty()).then(|| v.to_string())
+        };
+        let (issuer, audience, list, mail) = match (
+            get(&self.agent_issuer),
+            get(&self.agent_audience),
+            get(&self.agents),
+            get(&self.agent_mail_issuers),
+        ) {
+            (None, None, None, None) => return Ok(None),
+            (Some(i), Some(a), Some(l), Some(m)) => (i, a, l, m),
+            _ => bail!(
+                "agents need all of JMAP_MCP_AGENT_ISSUER, JMAP_MCP_AGENT_AUDIENCE, JMAP_MCP_AGENTS and JMAP_MCP_AGENT_MAIL_ISSUERS"
+            ),
+        };
+        let mut agents: Vec<agents::Agent> = Vec::new();
+        for entry in items(&list) {
+            let (name, subject) = entry
+                .split_once('=')
+                .map(|(n, s)| (n.trim(), s.trim()))
+                .filter(|(n, s)| !n.is_empty() && !s.is_empty())
+                .with_context(|| format!("JMAP_MCP_AGENTS: {entry:?} is not name=subject"))?;
+            ensure!(
+                !agents
+                    .iter()
+                    .any(|a| a.name == name || a.subject == subject),
+                "JMAP_MCP_AGENTS: {entry:?} repeats a name or a subject"
+            );
+            agents.push(agents::Agent {
+                name: name.into(),
+                subject: subject.into(),
+            });
+        }
+        ensure!(!agents.is_empty(), "JMAP_MCP_AGENTS names no agent");
+        let mut mail_issuers = Vec::new();
+        for i in items(&mail) {
+            url::Url::parse(i)
+                .with_context(|| format!("JMAP_MCP_AGENT_MAIL_ISSUERS: {i:?} is not a URL"))?;
+            mail_issuers.push(agents::mail_issuer(i).to_string());
+        }
+        ensure!(
+            !mail_issuers.is_empty(),
+            "JMAP_MCP_AGENT_MAIL_ISSUERS names no issuer"
+        );
+        Ok(Some(agents::Config {
+            issuer,
+            audience,
+            agents,
+            mail_issuers,
+        }))
+    }
+}
+
+/// The entries of a comma-separated list.
+fn items(s: &str) -> impl Iterator<Item = &str> {
+    s.split(',').map(str::trim).filter(|s| !s.is_empty())
 }
 
 /// Static credentials: one JMAP account configured by the operator instead of the OAuth bridge.
@@ -258,14 +345,13 @@ impl Global {
                 let (host, ip) = kv
                     .split_once('=')
                     .with_context(|| format!("invalid --dev-resolve entry {kv:?}"))?;
-                // Accept the Go form host:port=ip:port too; ports come from the URL.
+                // The Go form host:port=ip:port is accepted too.
                 let host = host.rsplit_once(':').map_or(host, |(h, p)| {
                     if p.parse::<u16>().is_ok() { h } else { host }
                 });
                 let ip = ip
-                    .parse::<std::net::SocketAddr>()
-                    .map(|s| s.ip())
-                    .or_else(|_| ip.parse::<IpAddr>())?;
+                    .parse::<SocketAddr>()
+                    .or_else(|_| ip.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 0)))?;
                 resolve.insert(host.to_ascii_lowercase(), ip);
             }
         }
@@ -299,6 +385,52 @@ fn files_url(v: Option<&str>) -> anyhow::Result<Option<Arc<str>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_settings() {
+        let args = |issuer: &str, audience: &str, agents: &str, mail: &str| AgentArgs {
+            agent_issuer: Some(issuer.into()),
+            agent_audience: Some(audience.into()),
+            agents: Some(agents.into()),
+            agent_mail_issuers: Some(mail.into()),
+        };
+        let (id, aud, mail) = (
+            "https://id.example.test",
+            "https://mcp.example.test/mcp",
+            "https://mail.example.test",
+        );
+        assert!(AgentArgs::default().config().unwrap().is_none());
+        assert!(args("", "", " ", "").config().unwrap().is_none());
+        let c = args(id, aud, "House hold=a1, Other=x==", &format!("{mail}/,"))
+            .config()
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.issuer, id);
+        assert_eq!(c.audience, aud);
+        assert_eq!(c.mail_issuers, [mail]);
+        let agents: Vec<_> = c
+            .agents
+            .iter()
+            .map(|a| (a.name.as_str(), a.subject.as_str()))
+            .collect();
+        assert_eq!(agents, [("House hold", "a1"), ("Other", "x==")]);
+        for bad in [
+            args(id, "", "A=a", mail),
+            args("", aud, "A=a", mail),
+            args(id, aud, "", mail),
+            args(id, aud, "A=a", ""),
+            args(id, aud, ",", mail),
+            args(id, aud, "a1", mail),
+            args(id, aud, "=a1", mail),
+            args(id, aud, "A=", mail),
+            args(id, aud, "A=a,B=a", mail),
+            args(id, aud, "A=a,A=b", mail),
+            args(id, aud, "A=a", ","),
+            args(id, aud, "A=a", "mail.example.test"),
+        ] {
+            assert!(bad.config().is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn files_urls() {

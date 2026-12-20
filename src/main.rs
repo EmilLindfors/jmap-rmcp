@@ -1,5 +1,6 @@
 //! jmap-rmcp: an MCP server giving AI assistants access to JMAP mailboxes.
 
+mod agents;
 mod archive;
 mod backend;
 mod config;
@@ -22,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 use crate::{
+    agents::Agents,
     backend::{LinkMode, OAuthBackend, StaticBackend},
     config::{Cli, Command, Global, ServeArgs, StaticArgs},
     mailauth::Env,
@@ -104,6 +106,7 @@ fn shutdown_token() -> CancellationToken {
 
 async fn serve(g: &Global, args: ServeArgs) -> anyhow::Result<()> {
     let env = Env::new(g.net()?);
+    let agents = args.agents.config()?;
     #[allow(clippy::type_complexity)]
     let (auth, backend, keys, mode, db): (
         http::Auth,
@@ -112,6 +115,11 @@ async fn serve(g: &Global, args: ServeArgs) -> anyhow::Result<()> {
         &'static str,
         Option<Arc<Store>>,
     ) = if args.static_creds.enabled() {
+        if agents.is_some() {
+            bail!(
+                "agents sign in to the OAuth bridge: leave out either their settings (JMAP_MCP_AGENT...) or the static credentials"
+            );
+        }
         let tokens = args.static_creds.api_tokens();
         if tokens.is_empty() {
             bail!(
@@ -153,7 +161,17 @@ async fn serve(g: &Global, args: ServeArgs) -> anyhow::Result<()> {
                 .with_context(|| format!("opening the database ({})", target.describe()))?,
         );
         tracing::info!(database = %target.describe(), "database ready");
-        let b = Arc::new(OAuthBackend::new(st.clone(), env.clone()));
+        let agents = match agents {
+            Some(c) => Some(Arc::new(Agents::new(c, env.clone())?)),
+            None => None,
+        };
+        if let Some(a) = agents.clone() {
+            let names: Vec<_> = a.list().iter().map(|a| a.name.as_str()).collect();
+            tracing::info!(issuer = %a.issuer(), agents = %names.join(", "), "agents may sign in");
+            // Now, so that a wrong issuer shows in the log before an agent calls.
+            tokio::spawn(async move { a.prepare().await });
+        }
+        let b = Arc::new(OAuthBackend::new(st.clone(), env.clone(), agents));
         (
             http::Auth::OAuth {
                 store: st.clone(),
@@ -226,6 +244,7 @@ async fn stdio(g: &Global, args: StaticArgs) -> anyhow::Result<()> {
         default_user: Some(UserCtx {
             user_id: store::LOCAL_USER.into(),
             base_url: None,
+            agent: None,
         }),
         checkpoints: Arc::new(tools::Checkpoints::new(db)),
     });

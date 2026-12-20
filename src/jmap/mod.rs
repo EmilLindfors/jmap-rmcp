@@ -132,6 +132,12 @@ impl Client {
         Ok(self.http.execute(req).await?)
     }
 
+    /// Whether the credentials can be used, refreshing them if they expired. Sends the mail
+    /// server nothing else.
+    pub async fn check_credentials(&self) -> anyhow::Result<()> {
+        self.creds.authorization().await.map(drop)
+    }
+
     /// Returns the cached JMAP session, fetching it on first use.
     pub async fn session(&self) -> anyhow::Result<Arc<Session>> {
         if let Some(s) = self.session.lock().unwrap().clone() {

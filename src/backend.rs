@@ -13,9 +13,10 @@ use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    agents::{Agents, mail_issuer},
     config::{StaticArgs, StaticAuth},
     jmap::{self, discover},
-    mailauth::{self, Env, StaticCredentials, TokenSource},
+    mailauth::{self, Env, SignInEnded, StaticCredentials, TokenSource},
     mailview::Attachment,
     store::{self, Keys, Store},
     tools::{Account, Backend, UserCtx},
@@ -39,6 +40,9 @@ pub struct AttachmentClaims {
     pub name: String,
     #[serde(rename = "t", default, skip_serializing_if = "String::is_empty")]
     pub content_type: String,
+    /// Subject of the agent the link was made for.
+    #[serde(rename = "g", default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     #[serde(rename = "e")]
     pub expires: i64,
 }
@@ -62,6 +66,7 @@ pub fn attachment_url(
         blob: att.id.clone(),
         name: att.name.clone(),
         content_type: att.content_type.clone(),
+        agent: user.agent.as_ref().map(|a| a.subject.clone()),
         expires: chrono::Utc::now().timestamp() + ATTACHMENT_TTL.as_secs() as i64,
     };
     let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims)?);
@@ -86,14 +91,17 @@ pub fn verify_attachment(keys: &Keys, token: &str) -> Option<AttachmentClaims> {
 pub struct OAuthBackend {
     pub store: Arc<Store>,
     pub env: Env,
+    /// Agents that sign in as themselves, when the operator listed any.
+    pub agents: Option<Arc<Agents>>,
     clients: Mutex<HashMap<String, Arc<jmap::Client>>>,
 }
 
 impl OAuthBackend {
-    pub fn new(store: Arc<Store>, env: Env) -> Self {
+    pub fn new(store: Arc<Store>, env: Env, agents: Option<Arc<Agents>>) -> Self {
         Self {
             store,
             env,
+            agents,
             clients: Mutex::new(HashMap::new()),
         }
     }
@@ -101,6 +109,69 @@ impl OAuthBackend {
     /// Drops the cached client of an account after its owner re-authorized.
     pub fn forget(&self, account_id: &str) {
         self.clients.lock().unwrap().remove(account_id);
+    }
+
+    /// The mailbox with this address, if its owner allowed the agent there.
+    pub async fn agent_account(
+        &self,
+        subject: &str,
+        email: &str,
+    ) -> anyhow::Result<Option<store::Account>> {
+        let Some(agents) = self.agents.as_ref().filter(|a| a.find(subject).is_some()) else {
+            return Ok(None);
+        };
+        let mut found = self
+            .store
+            .agent_accounts(agents.issuer(), subject, email)
+            .await?;
+        found.retain(|a| agents.trusts_mail_issuer(&a.issuer));
+        if found.len() > 1 {
+            tracing::warn!(mailbox = %email, "several of the agents' mail servers have this address: none is used");
+            return Ok(None);
+        }
+        Ok(found.pop())
+    }
+
+    /// Whether the mail server still renews the sign-in behind a mailbox. Once it refuses, what
+    /// the owner allowed there ends with the sign-in.
+    pub async fn sign_in_lasts(&self, a: &store::Account) -> anyhow::Result<bool> {
+        match self.client(a).await?.check_credentials().await {
+            Err(e) if e.downcast_ref::<SignInEnded>().is_some() => {
+                self.store.withdraw_all_agents(&a.id).await?;
+                Ok(false)
+            }
+            // Anything else, such as a mail server that is down, is for the call itself to report.
+            _ => Ok(true),
+        }
+    }
+
+    /// Allows exactly these of the listed agents in a mailbox whose address its mail server gave.
+    pub async fn set_allowed_agents(
+        &self,
+        account_id: &str,
+        issuer: &str,
+        email: &str,
+        subjects: &[String],
+    ) -> anyhow::Result<()> {
+        let agents = self.agents.as_ref().context("no agents are configured")?;
+        for a in agents.list() {
+            if subjects.contains(&a.subject) {
+                self.store
+                    .allow_agent(
+                        agents.issuer(),
+                        &a.subject,
+                        mail_issuer(issuer),
+                        email,
+                        account_id,
+                    )
+                    .await?;
+            } else {
+                self.store
+                    .withdraw_agent(agents.issuer(), &a.subject, account_id)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     async fn client(&self, a: &store::Account) -> anyhow::Result<Arc<jmap::Client>> {
@@ -163,6 +234,10 @@ impl Backend for OAuthBackend {
         Box::pin(async move {
             let mut out = Vec::new();
             for a in self.store.accounts(&user.user_id).await? {
+                // An agent has the one mailbox it named, whatever else its owner connected.
+                if user.agent.as_ref().is_some_and(|g| g.account_id != a.id) {
+                    continue;
+                }
                 out.push(Account {
                     client: self.client(&a).await?,
                     email: a.email,
@@ -179,6 +254,14 @@ impl Backend for OAuthBackend {
         email: &'a str,
     ) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
+            if let Some(g) = &user.agent {
+                // Its only mailbox is its default; the owner's own choice stays.
+                return if email.eq_ignore_ascii_case(&g.mailbox) {
+                    Ok(())
+                } else {
+                    Err(anyhow!("unknown account {email:?}"))
+                };
+            }
             self.store
                 .set_default(&user.user_id, email)
                 .await
@@ -194,6 +277,16 @@ impl Backend for OAuthBackend {
         att: &'a Attachment,
     ) -> BoxFuture<'a, anyhow::Result<String>> {
         Box::pin(async move { attachment_url(&self.store.keys, user, acct, account_id, att) })
+    }
+
+    fn allowed<'a>(&'a self, user: &'a UserCtx) -> BoxFuture<'a, anyhow::Result<bool>> {
+        Box::pin(async move {
+            let Some(g) = &user.agent else {
+                return Ok(true);
+            };
+            let a = self.agent_account(&g.subject, &g.mailbox).await?;
+            Ok(a.is_some_and(|a| a.id == g.account_id))
+        })
     }
 }
 
@@ -359,6 +452,7 @@ mod tests {
         let user = UserCtx {
             user_id: "u1".into(),
             base_url: Some("https://mcp.example.com/".into()),
+            agent: None,
         };
         let acct = Account {
             email: "a@example.com".into(),

@@ -41,9 +41,9 @@ main{max-width:30rem;margin:8vh auto;padding:0 1rem}.card{background:var(--card)
 h1{font-size:1.3rem;margin:0 0 .75rem}p{margin:.5rem 0}.muted{color:var(--muted);font-size:.9rem}.err{color:var(--err)}
 label{display:block;font-weight:600;margin:1rem 0 .25rem}input,select{width:100%;padding:.6rem .7rem;border:1px solid var(--line);border-radius:8px;background:transparent;color:inherit;font:inherit}
 .row{display:flex;gap:.5rem;margin-top:1.25rem}button{flex:1;padding:.65rem;border-radius:8px;border:1px solid var(--line);background:transparent;color:inherit;font:inherit;cursor:pointer}
-button.primary{background:var(--accent);border-color:var(--accent);color:#fff}code{word-break:break-all}dl{margin:.75rem 0}dt{font-weight:600}dd{margin:0 0 .5rem}"#;
+.check{display:flex;gap:.6rem;align-items:center;font-weight:400}.check input{width:auto}button.primary{background:var(--accent);border-color:var(--accent);color:#fff}code{word-break:break-all}dl{margin:.75rem 0}dt{font-weight:600}dd{margin:0 0 .5rem}"#;
 
-fn render(status: StatusCode, title: &str, body: &str) -> Response {
+pub fn render(status: StatusCode, title: &str, body: &str) -> Response {
     let html = format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -76,6 +76,43 @@ pub fn page(status: StatusCode, title: &str, msg: &str, d: &[(&str, &str)]) -> R
 
 /// The sign-in page: asks for the email address of the mailbox to connect.
 pub fn login(id: &str, p: &Pending, error: &str) -> Response {
+    let (intro, cancel) = if p.for_agents {
+        (
+            "Sign in to your mailbox to choose which agents may work in it.".to_string(),
+            "Cancel",
+        )
+    } else {
+        (client_intro(p), "Deny")
+    };
+    let err = if error.is_empty() {
+        String::new()
+    } else {
+        format!(r#"<p class="err">{}</p>"#, esc(error))
+    };
+    let body = format!(
+        r#"<h1>Connect your mailbox</h1>
+<p>{intro}</p>
+<p class="muted">Enter your email address. You will then sign in on your own mail server's page; your password never goes through this bridge or the assistant.</p>
+{err}<form method="post" action="authorize"><input type="hidden" name="request" value="{}">
+<label for="email">Email address</label><input id="email" name="email" type="email" autocomplete="email" required autofocus value="{}">
+<div class="row"><button type="submit" name="action" value="deny">{cancel}</button><button class="primary" type="submit" name="action" value="allow">Continue</button></div>
+</form>"#,
+        esc(id),
+        esc(&p.email)
+    );
+    render(
+        if error.is_empty() {
+            StatusCode::OK
+        } else {
+            StatusCode::BAD_REQUEST
+        },
+        "Connect your mailbox",
+        &body,
+    )
+}
+
+/// What the MCP client asks for, and where it receives it.
+fn client_intro(p: &Pending) -> String {
     let host = Url::parse(&p.redirect_uri)
         .ok()
         .map(|u| match u.host_str() {
@@ -96,31 +133,9 @@ pub fn login(id: &str, p: &Pending, error: &str) -> Response {
     } else {
         format!(" (it will receive access at <code>{}</code>)", esc(&host))
     };
-    let err = if error.is_empty() {
-        String::new()
-    } else {
-        format!(r#"<p class="err">{}</p>"#, esc(error))
-    };
-    let body = format!(
-        r#"<h1>Connect your mailbox</h1>
-<p><strong>{}</strong> asks to read and organize your email through this bridge{host_note}.</p>
-<p class="muted">Enter your email address. You will then sign in on your own mail server's page; your password never goes through this bridge or the assistant.</p>
-{err}<form method="post" action="authorize"><input type="hidden" name="request" value="{}">
-<label for="email">Email address</label><input id="email" name="email" type="email" autocomplete="email" required autofocus value="{}">
-<div class="row"><button type="submit" name="action" value="deny">Deny</button><button class="primary" type="submit" name="action" value="allow">Continue</button></div>
-</form>"#,
-        esc(name),
-        esc(id),
-        esc(&p.email)
-    );
-    render(
-        if error.is_empty() {
-            StatusCode::OK
-        } else {
-            StatusCode::BAD_REQUEST
-        },
-        "Connect your mailbox",
-        &body,
+    format!(
+        "<strong>{}</strong> asks to read and organize your email through this bridge{host_note}.",
+        esc(name)
     )
 }
 
@@ -131,12 +146,13 @@ pub async fn home(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         "Add its MCP address to your assistant with the API token configured on this server as a bearer token."
     };
     let msg = format!("This is an MCP server giving AI assistants access to JMAP mailboxes. {how}");
-    page(
-        StatusCode::OK,
-        "jmap-rmcp",
-        &msg,
-        &[("MCP address", &app.resource(&headers))],
-    )
+    let resource = app.resource(&headers);
+    let connect = format!("{}/connect", app.base(&headers));
+    let mut details = vec![("MCP address", resource.as_str())];
+    if app.agents().is_some() {
+        details.push(("Choose which agents may work in your mailbox", &connect));
+    }
+    page(StatusCode::OK, "jmap-rmcp", &msg, &details)
 }
 
 /// The token protecting /admin, printed by `jmap-rmcp admin-token`.

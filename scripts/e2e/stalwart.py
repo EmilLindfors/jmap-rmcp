@@ -47,6 +47,9 @@ sh("docker", "restart", NAME)
 addr = wait(lambda: port("443"))
 base = "https://" + addr
 wait(lambda: opener.open(base + "/.well-known/oauth-authorization-server", timeout=5).read())
+# Test mail comes from domains whose DMARC policy it fails: as spam it would not be news to whats_new.
+jmap(base, admin_user, admin_pass, [["x:SpamSettings/set", {"update": {"singleton": {"enable": False}}}, "s"],
+                                    ["x:Action/set", {"create": {"r": {"@type": "ReloadSettings"}}}, "r"]])
 doms = jmap(base, admin_user, admin_pass, [["x:Domain/query", {}, "d"]])[0][1]["ids"]
 user, pw = "alice", secrets.token_urlsafe(12)
 r = jmap(base, admin_user, admin_pass, [["x:Account/set", {"create": {"u": {"@type": "User", "name": user, "domainId": doms[0],

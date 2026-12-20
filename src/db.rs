@@ -26,9 +26,13 @@ const SQLITE_MIGRATIONS: &[&str] = &[
     include_str!("../migrations/002_code_family.sql"),
     include_str!("../migrations/003_checkpoints.sql"),
     include_str!("../migrations/004_settings.sql"),
+    include_str!("../migrations/005_agent_permissions.sql"),
 ];
 
-const POSTGRES_MIGRATIONS: &[&str] = &[include_str!("../migrations/postgres/001_init.sql")];
+const POSTGRES_MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/postgres/001_init.sql"),
+    include_str!("../migrations/postgres/002_agent_permissions.sql"),
+];
 
 /// Schema of the tables on PostgreSQL.
 const PG_SCHEMA: &str = "jmap_mcp";

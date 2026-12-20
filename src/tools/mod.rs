@@ -18,7 +18,7 @@ mod read;
 mod sharing;
 mod write;
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use tokio_util::sync::CancellationToken;
 
@@ -56,6 +56,28 @@ pub struct UserCtx {
     pub user_id: String,
     /// Public base URL of the server, for attachment links.
     pub base_url: Option<String>,
+    /// Set when an agent signed in as itself and works in this user's mailbox.
+    pub agent: Option<AgentCtx>,
+}
+
+/// An agent and the one mailbox it named.
+#[derive(Clone, Debug)]
+pub struct AgentCtx {
+    pub name: String,
+    pub subject: String,
+    /// Address of the mailbox.
+    pub mailbox: String,
+    pub account_id: String,
+}
+
+impl UserCtx {
+    /// Who sessions and pending confirmations belong to: the user, or the agent in one mailbox.
+    pub fn caller(&self) -> String {
+        match &self.agent {
+            None => self.user_id.clone(),
+            Some(a) => format!("{}\u{0}{}\u{0}{}", self.user_id, a.subject, a.account_id),
+        }
+    }
 }
 
 /// Access to the accounts of the current user.
@@ -74,6 +96,38 @@ pub trait Backend: Send + Sync {
         account_id: &'a str,
         att: &'a Attachment,
     ) -> BoxFuture<'a, anyhow::Result<String>>;
+    /// Whether an agent is still allowed in the mailbox it named; anyone else always is.
+    fn allowed<'a>(&'a self, _user: &'a UserCtx) -> BoxFuture<'a, anyhow::Result<bool>> {
+        Box::pin(std::future::ready(Ok(true)))
+    }
+}
+
+/// How often the permission behind an open stream is checked.
+const PERMISSION_CHECK: Duration = Duration::from_secs(5);
+
+/// [`Backend::allowed`], waiting for an answer while the database has none.
+pub async fn still_allowed(backend: &dyn Backend, user: &UserCtx) -> bool {
+    loop {
+        match backend.allowed(user).await {
+            Ok(a) => return a,
+            Err(e) => tracing::warn!("checking an agent's permission: {e:#}"),
+        }
+        tokio::time::sleep(PERMISSION_CHECK).await;
+    }
+}
+
+/// Ends when the user withdraws the agent's permission; never for anyone else.
+pub async fn withdrawn(backend: &dyn Backend, user: &UserCtx) {
+    let Some(agent) = &user.agent else {
+        return std::future::pending().await;
+    };
+    loop {
+        tokio::time::sleep(PERMISSION_CHECK).await;
+        if !still_allowed(backend, user).await {
+            tracing::debug!(agent = %agent.name, mailbox = %agent.mailbox, "the permission ended");
+            return;
+        }
+    }
 }
 
 pub struct Options {
@@ -404,7 +458,7 @@ impl ServerHandler for MailServer {
         let mut d = match Dialog::new(
             &ctx,
             &self.inner.codec,
-            format!("{}\u{0}{name}", user.user_id),
+            format!("{}\u{0}{name}", user.caller()),
             user,
             request.request_state.as_deref(),
             request.input_responses.as_ref(),

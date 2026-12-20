@@ -482,11 +482,12 @@ impl Env {
         let bytes = resp.bytes().await?;
         if !status.is_success() {
             let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-            bail!(
-                "token endpoint: HTTP {} {}",
-                status.as_u16(),
-                oauth_error_text(&v)
-            );
+            return Err(TokenError {
+                status: status.as_u16(),
+                code: v["error"].as_str().unwrap_or_default().to_string(),
+                text: oauth_error_text(&v),
+            }
+            .into());
         }
         serde_json::from_slice(&bytes).context("token endpoint: invalid response")
     }
@@ -500,6 +501,21 @@ pub enum RegisterError {
     #[error("dynamic client registration refused: {0}")]
     Refused(String),
 }
+
+/// An error response of a token endpoint.
+#[derive(Debug, thiserror::Error)]
+#[error("token endpoint: HTTP {status} {text}")]
+pub struct TokenError {
+    pub status: u16,
+    /// The OAuth error code, such as invalid_grant.
+    pub code: String,
+    pub text: String,
+}
+
+/// The mail server will not renew a sign-in: its user has to sign in again.
+#[derive(Debug, thiserror::Error)]
+#[error("the mail server no longer renews this sign-in")]
+pub struct SignInEnded;
 
 fn oauth_error_text(v: &Value) -> String {
     match (v["error"].as_str(), v["error_description"].as_str()) {
@@ -695,12 +711,18 @@ pub trait TokenStore: Send + Sync {
     fn save<'a>(&'a self, t: &'a MailToken) -> BoxFuture<'a, ()>;
 }
 
+/// How long another instance that refreshed the same token gets to store what it received.
+const STORE_GRACE: Duration = Duration::from_secs(1);
+const REFRESH_ATTEMPTS: usize = 3;
+
 /// JMAP credentials backed by an OAuth token that refreshes transparently.
-pub struct TokenSource {
+pub struct TokenSource(Arc<Source>);
+
+struct Source {
     env: Env,
     meta: Meta,
     registration: Registration,
-    token: tokio::sync::Mutex<MailToken>,
+    token: Arc<tokio::sync::Mutex<MailToken>>,
     store: Option<Arc<dyn TokenStore>>,
 }
 
@@ -712,39 +734,87 @@ impl TokenSource {
         token: MailToken,
         store: Option<Arc<dyn TokenStore>>,
     ) -> Self {
-        Self {
+        Self(Arc::new(Source {
             env,
             meta,
             registration,
-            token: tokio::sync::Mutex::new(token),
+            token: Arc::new(tokio::sync::Mutex::new(token)),
             store,
-        }
+        }))
     }
 
     async fn current(&self) -> anyhow::Result<String> {
-        let mut tok = self.token.lock().await;
-        if tok.expired()
-            && let Some(store) = &self.store
-            && let Some(fresh) = store.load().await
-        {
-            // Another instance may have refreshed it (and the refresh token with it).
+        let tok = self.0.token.clone().lock_owned().await;
+        if !tok.expired() {
+            return Ok(tok.access_token.clone());
+        }
+        // In a task of its own: a caller that goes away between the mail server's answer and the
+        // save would lose a rotated refresh token, and with it the sign-in.
+        tokio::spawn(self.0.clone().renew(tok)).await?
+    }
+}
+
+impl Source {
+    async fn renew(
+        self: Arc<Self>,
+        mut tok: tokio::sync::OwnedMutexGuard<MailToken>,
+    ) -> anyhow::Result<String> {
+        // Another instance may have refreshed it (and the refresh token with it).
+        if let Some(fresh) = self.stored().await {
             *tok = fresh;
         }
-        if tok.expired() {
+        for _ in 0..REFRESH_ATTEMPTS {
+            if !tok.expired() {
+                return Ok(tok.access_token.clone());
+            }
             let Some(rt) = tok.refresh_token.clone() else {
-                return Err(anyhow!(JmapError::Unauthorized).context("the mail token expired"));
+                return Err(anyhow!(JmapError::Unauthorized)
+                    .context("the mail token expired")
+                    .context(SignInEnded));
             };
-            let resp = self
-                .env
-                .refresh(&self.meta, &self.registration, &rt)
-                .await
-                .map_err(|e| anyhow!(JmapError::Unauthorized).context(format!("{e:#}")))?;
-            *tok = resp.token(Some(&rt));
-            if let Some(store) = &self.store {
-                store.save(&tok).await;
+            let e = match self.env.refresh(&self.meta, &self.registration, &rt).await {
+                Ok(resp) => {
+                    *tok = resp.token(Some(&rt));
+                    if let Some(store) = &self.store {
+                        store.save(&tok).await;
+                    }
+                    return Ok(tok.access_token.clone());
+                }
+                Err(e) => e,
+            };
+            let refused = e
+                .downcast_ref::<TokenError>()
+                .is_some_and(|t| t.code == "invalid_grant");
+            let e = anyhow!(JmapError::Unauthorized).context(format!("{e:#}"));
+            if !refused {
+                return Err(e);
+            }
+            // The refresh token is spent if another instance used it at the same moment: the
+            // sign-in goes on with what that one stored.
+            match self.stored_after(&tok.access_token).await {
+                Some(fresh) => *tok = fresh,
+                None => return Err(e.context(SignInEnded)),
             }
         }
-        Ok(tok.access_token.clone())
+        Err(anyhow!(JmapError::Unauthorized)
+            .context("other instances keep refreshing the mail token first"))
+    }
+
+    async fn stored(&self) -> Option<MailToken> {
+        self.store.as_ref()?.load().await
+    }
+
+    /// The stored token once it is another than `old`, if that happens soon.
+    async fn stored_after(&self, old: &str) -> Option<MailToken> {
+        for wait in [Duration::ZERO, STORE_GRACE] {
+            tokio::time::sleep(wait).await;
+            if let Some(t) = self.stored().await
+                && t.access_token != old
+            {
+                return Some(t);
+            }
+        }
+        None
     }
 }
 
@@ -862,6 +932,128 @@ mod tests {
             ..ok
         };
         assert!(id_token_subject(&m, "cid", &none, "n").is_err());
+    }
+
+    /// A token kept in memory, as the database keeps it.
+    struct Memory(std::sync::Mutex<MailToken>);
+
+    impl TokenStore for Memory {
+        fn load(&self) -> BoxFuture<'_, Option<MailToken>> {
+            Box::pin(std::future::ready(Some(self.0.lock().unwrap().clone())))
+        }
+        fn save<'a>(&'a self, t: &'a MailToken) -> BoxFuture<'a, ()> {
+            *self.0.lock().unwrap() = t.clone();
+            Box::pin(std::future::ready(()))
+        }
+    }
+
+    /// A token endpoint that accepts each refresh token once, the first being r0, and takes a
+    /// moment to answer. Returns its address.
+    async fn rotating_server(lifetime: i64) -> String {
+        use axum::{Json, Router, http::StatusCode as Status, routing::post};
+        let next = Arc::new(std::sync::Mutex::new(0));
+        let app = Router::new().route(
+            "/token",
+            post(move |body: String| {
+                let next = next.clone();
+                async move {
+                    let n = {
+                        let mut n = next.lock().unwrap();
+                        if body.contains("refresh_token=down") {
+                            return (Status::BAD_GATEWAY, Json(json!({})));
+                        }
+                        if !body.contains(&format!("refresh_token=r{n}&")) {
+                            return (Status::BAD_REQUEST, Json(json!({"error": "invalid_grant"})));
+                        }
+                        *n += 1;
+                        *n
+                    };
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let t = json!({"access_token": format!("a{n}"), "refresh_token": format!("r{n}"), "expires_in": lifetime});
+                    (Status::OK, Json(t))
+                }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await });
+        format!("http://{addr}/token")
+    }
+
+    fn expired(refresh: Option<&str>) -> MailToken {
+        MailToken {
+            access_token: "old".into(),
+            refresh_token: refresh.map(str::to_owned),
+            expiry: Some(1),
+            ..Default::default()
+        }
+    }
+
+    fn source(endpoint: &str, store: &Arc<Memory>) -> TokenSource {
+        let net = netguard::Options {
+            allow_http: true,
+            allow_private: true,
+            ..Default::default()
+        };
+        let token = store.0.lock().unwrap().clone();
+        TokenSource::new(
+            Env::new(net),
+            Meta {
+                token_endpoint: endpoint.into(),
+                ..Default::default()
+            },
+            Registration {
+                client_id: "c".into(),
+                auth_method: "none".into(),
+                ..Default::default()
+            },
+            token,
+            Some(store.clone()),
+        )
+    }
+
+    #[tokio::test]
+    async fn rotation_by_two_instances() {
+        let url = rotating_server(3600).await;
+        let store = Arc::new(Memory(std::sync::Mutex::new(expired(Some("r0")))));
+        let (a, b) = (source(&url, &store), source(&url, &store));
+        // Both use r0 at once: one is refused and takes what the other stored.
+        let (x, y) = tokio::join!(a.current(), b.current());
+        assert_eq!((x.unwrap(), y.unwrap()), ("a1".into(), "a1".into()));
+        assert_eq!(store.0.lock().unwrap().refresh_token.as_deref(), Some("r1"));
+    }
+
+    #[tokio::test]
+    async fn rotation_with_tokens_that_expire_before_the_other_instance_looks() {
+        // As seen here they last a second, less than STORE_GRACE and the answer take.
+        let url = rotating_server(31).await;
+        let store = Arc::new(Memory(std::sync::Mutex::new(expired(Some("r0")))));
+        let (a, b) = (source(&url, &store), source(&url, &store));
+        let (x, y) = tokio::join!(a.current(), b.current());
+        let mut got = [x.unwrap(), y.unwrap()];
+        got.sort();
+        assert_eq!(got, ["a1", "a2"]);
+    }
+
+    #[tokio::test]
+    async fn a_caller_that_leaves_does_not_lose_the_refreshed_token() {
+        let url = rotating_server(3600).await;
+        let store = Arc::new(Memory(std::sync::Mutex::new(expired(Some("r0")))));
+        let s = source(&url, &store);
+        let left = tokio::time::timeout(Duration::from_millis(100), s.current()).await;
+        assert!(left.is_err(), "the server answers later than that");
+        assert_eq!(s.current().await.unwrap(), "a1");
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_sign_in() {
+        let url = rotating_server(3600).await;
+        for (refresh, ended) in [(Some("spent"), true), (None, true), (Some("down"), false)] {
+            let store = Arc::new(Memory(std::sync::Mutex::new(expired(refresh))));
+            let e = source(&url, &store).current().await.unwrap_err();
+            assert_eq!(e.downcast_ref::<SignInEnded>().is_some(), ended, "{e:#}");
+            assert!(e.downcast_ref::<JmapError>().is_some(), "{e:#}");
+        }
     }
 
     #[test]

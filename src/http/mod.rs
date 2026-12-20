@@ -1,6 +1,7 @@
 //! HTTP mode: MCP over Streamable HTTP, protected either by the built-in OAuth authorization
 //! server (the bridge) or by static bearer tokens.
 
+mod agents;
 mod oauth;
 mod pages;
 
@@ -29,6 +30,7 @@ use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    agents::Agents,
     backend::{OAuthBackend, verify_attachment},
     mailauth::Env,
     netguard,
@@ -57,6 +59,8 @@ pub struct App {
     pub env: Env,
     pub enable_send: bool,
     limiter: RateLimiter,
+    sessions: Arc<LocalSessionManager>,
+    agent_sessions: agents::Sessions,
     cimd: Mutex<HashMap<String, (store::Client, Instant)>>,
 }
 
@@ -77,6 +81,8 @@ impl App {
             env,
             enable_send,
             limiter: RateLimiter::new(60, Duration::from_secs(60)),
+            sessions: Arc::default(),
+            agent_sessions: agents::Sessions::default(),
             cimd: Mutex::new(HashMap::new()),
         })
     }
@@ -98,6 +104,12 @@ impl App {
             Auth::OAuth { store, backend } => Some((store, backend)),
             Auth::Static { .. } => None,
         }
+    }
+
+    /// The agents that sign in as themselves, when the operator listed any.
+    fn agents(&self) -> Option<(&Arc<Store>, &Arc<Agents>)> {
+        let (store, backend) = self.oauth()?;
+        Some((store, backend.agents.as_ref()?))
     }
 }
 
@@ -335,8 +347,10 @@ async fn mcp_auth(State(app): State<Arc<App>>, mut req: Request, next: Next) -> 
         return unauthorized(&app, &headers, None);
     };
     let base = app.base(&headers);
-    let user_id = match &app.auth {
-        Auth::Static { tokens } => {
+    let agents = app.agents().filter(|_| agents::may_be_agent(token));
+    let mut agent = None;
+    let user_id = match (&app.auth, agents) {
+        (Auth::Static { tokens }, _) => {
             let ok = tokens
                 .iter()
                 .any(|t| bool::from(t.as_bytes().ct_eq(token.as_bytes())));
@@ -345,7 +359,16 @@ async fn mcp_auth(State(app): State<Arc<App>>, mut req: Request, next: Next) -> 
             }
             store::LOCAL_USER.to_string()
         }
-        Auth::OAuth { store, .. } => {
+        (Auth::OAuth { backend, .. }, Some((_, agents))) => {
+            match agents::authenticate(agents, backend, &headers, token).await {
+                Ok((user_id, a)) => {
+                    agent = Some(a);
+                    user_id
+                }
+                Err(refusal) => return refusal.response(&app, &headers),
+            }
+        }
+        (Auth::OAuth { store, .. }, None) => {
             let g = match store.token(token, store::ACCESS_TOKEN).await {
                 Ok(g) => g,
                 Err(_) => return unauthorized(&app, &headers, Some("invalid_token")),
@@ -367,11 +390,26 @@ async fn mcp_auth(State(app): State<Arc<App>>, mut req: Request, next: Next) -> 
             g.user_id
         }
     };
-    req.extensions_mut().insert(UserCtx {
+    let user = UserCtx {
         user_id,
         base_url: Some(base),
-    });
-    next.run(req).await
+        agent,
+    };
+    let session = agents::session_id(&headers);
+    if session.is_some_and(|id| !app.agent_sessions.permits(id, &user)) {
+        return agents::unknown_session();
+    }
+    req.extensions_mut().insert(user.clone());
+    let resp = next.run(req).await;
+    if user.agent.is_none() {
+        return resp;
+    }
+    if session.is_none()
+        && let Some(id) = agents::session_id(resp.headers())
+    {
+        app.agent_sessions.opened(id, &user, &app.sessions).await;
+    }
+    agents::until_withdrawn(&app, user, resp)
 }
 
 /// Serves a signed, short-lived attachment download.
@@ -380,9 +418,21 @@ async fn attachment(State(app): State<Arc<App>>, Path(token): Path<String>) -> R
     let Some(c) = verify_attachment(&app.keys, &token) else {
         return not_found();
     };
+    // A link made for an agent stops with its permission.
+    if let Some(agent) = &c.agent {
+        let Some((_, backend)) = app.oauth() else {
+            return not_found();
+        };
+        match backend.agent_account(agent, &c.email).await {
+            Ok(Some(a)) if a.user_id == c.user => {}
+            Ok(_) => return not_found(),
+            Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "unavailable\n").into_response(),
+        }
+    }
     let user = UserCtx {
         user_id: c.user.clone(),
         base_url: None,
+        agent: None,
     };
     let accts = match app.backend.accounts(&user).await {
         Ok(a) => a,
@@ -461,7 +511,7 @@ pub fn router(app: Arc<App>, server: MailServer, stateless: bool, ct: Cancellati
         .with_cancellation_token(ct);
     let mcp = StreamableHttpService::new(
         move || Ok(server.for_session()),
-        LocalSessionManager::default().into(),
+        app.sessions.clone(),
         config,
     );
 
@@ -479,7 +529,14 @@ pub fn router(app: Arc<App>, server: MailServer, stateless: bool, ct: Cancellati
         );
 
     if app.oauth().is_some() {
-        let forms = Router::new()
+        let mut forms = Router::new();
+        if app.agents().is_some() {
+            forms = forms.route(
+                "/connect",
+                get(agents::connect).post(agents::connect_submit),
+            );
+        }
+        let forms = forms
             .route(
                 "/authorize",
                 get(oauth::authorize).post(oauth::authorize_submit),
@@ -617,6 +674,313 @@ mod tests {
             "https://mcp.example.com/mcp",
             "https://other.example.com/mcp"
         ));
+    }
+
+    const INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
+
+    /// A bridge with two connected mailboxes, anna's and ben's, and no mail server behind them.
+    struct Bridge {
+        url: String,
+        store: Arc<Store>,
+        http: reqwest::Client,
+        accounts: HashMap<&'static str, store::Account>,
+        _dir: tempfile::TempDir,
+    }
+
+    const MAIL: &str = "https://mail.example.com";
+
+    impl Bridge {
+        async fn start() -> Self {
+            use crate::{
+                agents::tests as idp,
+                mailauth::{MailToken, Meta, Registration},
+                tools::{Checkpoints, Options},
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let target = crate::db::Target::Sqlite(dir.path().into());
+            let store = Arc::new(Store::open(&target, [3; 32]).await.unwrap());
+            let host = store::Host {
+                meta: Meta {
+                    issuer: MAIL.into(),
+                    ..Default::default()
+                },
+                registration: Registration::default(),
+            };
+            store
+                .save_host(MAIL, crate::backend::HOST_KIND, &host)
+                .await
+                .unwrap();
+            let mut accounts = HashMap::new();
+            for name in ["anna", "ben"] {
+                let mut a = store::Account {
+                    id: String::new(),
+                    user_id: store.upsert_user(MAIL, name).await.unwrap(),
+                    email: format!("{name}@example.com"),
+                    issuer: MAIL.into(),
+                    session_url: format!("{MAIL}/jmap/session"),
+                    token: MailToken {
+                        access_token: name.into(),
+                        ..Default::default()
+                    },
+                    is_default: false,
+                };
+                a.id = store.save_account(&a).await.unwrap();
+                accounts.insert(name, a);
+            }
+            // The mail server's name leads to a closed port.
+            let closed = (
+                "mail.example.com".to_string(),
+                "127.0.0.1:1".parse().unwrap(),
+            );
+            let env = Env::new(netguard::Options {
+                resolve: HashMap::from([closed]),
+                ..Default::default()
+            });
+            let agents = Some(Arc::new(idp::agents()));
+            let backend = Arc::new(OAuthBackend::new(store.clone(), env.clone(), agents));
+            let server = MailServer::new(Options {
+                backend: backend.clone(),
+                send_enabled: false,
+                archive: None,
+                files_url: None,
+                mode: "oauth",
+                state_key: [4; 32],
+                default_user: None,
+                checkpoints: Arc::new(Checkpoints::new(None)),
+            });
+            let auth = Auth::OAuth {
+                store: store.clone(),
+                backend: backend.clone(),
+            };
+            let public = idp::AUDIENCE.trim_end_matches("/mcp").to_string();
+            let app = App::new(Some(public), auth, backend, store.keys.clone(), env, false);
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/mcp", l.local_addr().unwrap());
+            let r = router(app, server, false, CancellationToken::new());
+            tokio::spawn(async move {
+                axum::serve(l, r.into_make_service_with_connect_info::<SocketAddr>()).await
+            });
+            Self {
+                url,
+                store,
+                http: reqwest::Client::builder().no_proxy().build().unwrap(),
+                accounts,
+                _dir: dir,
+            }
+        }
+
+        async fn allow(&self, name: &str) {
+            let a = &self.accounts[name];
+            self.store
+                .allow_agent(
+                    crate::agents::tests::ISSUER,
+                    "agent-1",
+                    MAIL,
+                    &a.email,
+                    &a.id,
+                )
+                .await
+                .unwrap();
+        }
+
+        async fn withdraw(&self, name: &str) {
+            self.store
+                .withdraw_all_agents(&self.accounts[name].id)
+                .await
+                .unwrap();
+        }
+
+        fn request(
+            &self,
+            method: Method,
+            token: &str,
+            mailbox: Option<&str>,
+            session: Option<&str>,
+        ) -> reqwest::RequestBuilder {
+            let mut r = self
+                .http
+                .request(method.clone(), &self.url)
+                .bearer_auth(token)
+                .header("accept", "application/json, text/event-stream")
+                .header("content-type", "application/json");
+            if method == Method::POST {
+                r = r.body(INIT);
+            }
+            if let Some(m) = mailbox {
+                r = r.header("Jmap-Mcp-Mailbox", m);
+            }
+            if let Some(s) = session {
+                r = r.header("Mcp-Session-Id", s);
+            }
+            r
+        }
+
+        async fn status(&self, r: reqwest::RequestBuilder) -> u16 {
+            r.send().await.unwrap().status().as_u16()
+        }
+
+        /// Opens an MCP session and returns its id.
+        async fn open(&self, token: &str, mailbox: Option<&str>) -> String {
+            let r = self.request(Method::POST, token, mailbox, None);
+            let r = r.send().await.unwrap();
+            assert_eq!(r.status(), 200);
+            let id = r.headers()["mcp-session-id"].to_str().unwrap().to_string();
+            r.bytes().await.unwrap();
+            id
+        }
+
+        /// An assistant's access token.
+        async fn assistant(&self, name: &str) -> String {
+            let g = store::Grant {
+                user_id: self.accounts[name].user_id.clone(),
+                resource: crate::agents::tests::AUDIENCE.into(),
+                scope: MCP_SCOPE.into(),
+                ..Default::default()
+            };
+            let t = store::random_token("jmcp_at_");
+            self.store
+                .save_token(&t, store::ACCESS_TOKEN, &g, Duration::from_secs(60))
+                .await
+                .unwrap();
+            t
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_is_refused_the_same_way_for_every_reason() {
+        use crate::agents::tests as idp;
+        let b = Bridge::start().await;
+        let token = idp::token(&idp::claims());
+        b.allow("anna").await;
+        b.open(&token, Some("Anna@example.com")).await;
+
+        // ben allowed it, but the mail server ended that sign-in.
+        let mut ended = b.accounts["ben"].token.clone();
+        ended.expiry = Some(1);
+        let answer = async |mailbox: Option<&str>| {
+            let r = b.request(Method::POST, &token, mailbox, None);
+            let r = r.send().await.unwrap();
+            let mut h = r.headers().clone();
+            h.remove("date");
+            (r.status().as_u16(), h, r.text().await.unwrap())
+        };
+        let none = answer(None).await;
+        assert_eq!(none.0, 403);
+        assert_eq!(answer(Some("nobody@example.com")).await, none);
+        assert_eq!(answer(Some("ben@example.com")).await, none);
+        b.allow("ben").await;
+        b.store
+            .update_token(&b.accounts["ben"].id, &ended)
+            .await
+            .unwrap();
+        assert_eq!(answer(Some("ben@example.com")).await, none);
+        let left = b
+            .store
+            .allowed_agents(idp::ISSUER, &b.accounts["ben"].id)
+            .await;
+        assert!(left.unwrap().is_empty(), "the permission ended with it");
+        b.withdraw("anna").await;
+        assert_eq!(answer(Some("anna@example.com")).await, none);
+
+        // A token that does not count gets the answer any other bad token gets.
+        b.allow("anna").await;
+        let mut bad = idp::claims();
+        bad["sub"] = "agent-2".into();
+        for t in [idp::token(&bad), "nonsense".into(), "a.b.c".into()] {
+            let r = b.request(Method::POST, &t, Some("anna@example.com"), None);
+            assert_eq!(b.status(r).await, 401, "{t}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_attachment_link_ends_with_the_agents_permission() {
+        use crate::{backend::attachment_url, mailview::Attachment, tools};
+        let b = Bridge::start().await;
+        let anna = &b.accounts["anna"];
+        let link = |agent: Option<&str>| {
+            let user = UserCtx {
+                user_id: anna.user_id.clone(),
+                base_url: Some(b.url.trim_end_matches("/mcp").into()),
+                agent: agent.map(|subject| tools::AgentCtx {
+                    name: "Household".into(),
+                    subject: subject.into(),
+                    mailbox: anna.email.clone(),
+                    account_id: anna.id.clone(),
+                }),
+            };
+            let creds = crate::mailauth::StaticCredentials::basic("u", "p");
+            let acct = tools::Account {
+                email: anna.email.clone(),
+                client: Arc::new(crate::jmap::Client::new(
+                    reqwest::Client::new(),
+                    netguard::Options::default(),
+                    "https://x/".into(),
+                    Arc::new(creds),
+                )),
+                is_default: true,
+            };
+            let att = Attachment {
+                id: "B1".into(),
+                name: "f.pdf".into(),
+                content_type: "application/pdf".into(),
+                size: 3,
+            };
+            b.http
+                .get(attachment_url(&b.store.keys, &user, &acct, "acc1", &att).unwrap())
+        };
+        // 502: the link is good, and only the mail server is missing here.
+        assert_eq!(b.status(link(None)).await, 502);
+        assert_eq!(b.status(link(Some("agent-1"))).await, 404);
+        b.allow("anna").await;
+        assert_eq!(b.status(link(Some("agent-1"))).await, 502);
+        assert_eq!(b.status(link(Some("agent-2"))).await, 404);
+        b.withdraw("anna").await;
+        assert_eq!(b.status(link(Some("agent-1"))).await, 404);
+        assert_eq!(b.status(link(None)).await, 502);
+    }
+
+    #[tokio::test]
+    async fn a_session_belongs_to_one_agent_and_mailbox() {
+        use crate::agents::tests as idp;
+        let b = Bridge::start().await;
+        let token = idp::token(&idp::claims());
+        b.allow("anna").await;
+        b.allow("ben").await;
+        let (anna, ben) = (Some("anna@example.com"), Some("ben@example.com"));
+        let session = b.open(&token, anna).await;
+        let s = Some(session.as_str());
+        let assistant = b.assistant("anna").await;
+        for m in [Method::GET, Method::POST, Method::DELETE] {
+            let r = b.request(m.clone(), &token, ben, s);
+            assert_eq!(b.status(r).await, 404, "{m} for the other mailbox");
+            let r = b.request(m.clone(), &assistant, None, s);
+            assert_eq!(b.status(r).await, 404, "{m} by an assistant");
+        }
+        // Nor does an agent get into an assistant's session, even for the same mailbox.
+        let theirs = b.open(&assistant, None).await;
+        let r = b.request(Method::GET, &token, anna, Some(&theirs));
+        assert_eq!(b.status(r).await, 404);
+        // The header means nothing with an assistant's token.
+        let r = b.request(
+            Method::GET,
+            &assistant,
+            Some("nobody@example.com"),
+            Some(&theirs),
+        );
+        assert_eq!(b.status(r).await, 200);
+
+        // Its own session works, and an open stream ends when the permission does.
+        let r = b
+            .request(Method::GET, &token, anna, s)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        b.withdraw("anna").await;
+        let end = tokio::time::timeout(Duration::from_secs(15), r.bytes()).await;
+        assert!(end.is_ok(), "the stream stayed open");
+        let r = b.request(Method::GET, &token, anna, s);
+        assert_eq!(b.status(r).await, 403);
     }
 
     #[test]

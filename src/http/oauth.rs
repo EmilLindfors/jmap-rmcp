@@ -24,8 +24,9 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use url::Url;
 
-use super::{App, MCP_SCOPE, pages, same_resource};
+use super::{App, MCP_SCOPE, agents, pages, same_resource};
 use crate::{
+    agents::mail_issuer,
     backend::HOST_KIND,
     jmap::{self, discover},
     mailauth::{self, RegisterError, StaticCredentials},
@@ -356,6 +357,9 @@ pub struct Pending {
     pub nonce: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cookie: String,
+    /// Started on /connect, by a person and no MCP client: it leads to the agents' page.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_agents: bool,
 }
 
 /// Sends the client back to its redirect URI with parameters.
@@ -384,6 +388,17 @@ fn redirect_with(p: &Pending, base: &str, params: &[(&str, &str)]) -> Response {
 }
 
 fn redirect_error(p: &Pending, base: &str, code: &str, desc: &str) -> Response {
+    if p.for_agents {
+        return pages::page(
+            StatusCode::BAD_REQUEST,
+            "Not connected",
+            &format!(
+                "The mailbox was not connected: {}.",
+                if desc.is_empty() { code } else { desc }
+            ),
+            &[],
+        );
+    }
     redirect_with(p, base, &[("error", code), ("error_description", desc)])
 }
 
@@ -451,17 +466,25 @@ pub async fn authorize(
             &format!("unknown resource {res}"),
         );
     }
-    let id = random_token("");
-    if let Err(e) = st.save_auth_request(&id, &p, REQUEST_TTL).await {
-        tracing::error!("saving authorization request: {e:#}");
-        return pages::page(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Error",
-            "Please retry.",
-            &[],
-        );
+    match start(st, p).await {
+        Ok(resp) => resp,
+        Err(e) => {
+            tracing::error!("saving authorization request: {e:#}");
+            pages::page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Error",
+                "Please retry.",
+                &[],
+            )
+        }
     }
-    pages::login(&id, &p, "")
+}
+
+/// Saves a new sign-in and shows its first page.
+pub async fn start(st: &store::Store, p: Pending) -> anyhow::Result<Response> {
+    let id = random_token("");
+    st.save_auth_request(&id, &p, REQUEST_TTL).await?;
+    Ok(pages::login(&id, &p, ""))
 }
 
 #[derive(Deserialize)]
@@ -478,7 +501,7 @@ fn expired() -> Response {
     pages::page(
         StatusCode::BAD_REQUEST,
         "Expired",
-        "This sign-in request has expired. Start again from your assistant.",
+        "This sign-in request has expired. Start again where you came from.",
         &[],
     )
 }
@@ -516,6 +539,19 @@ pub async fn authorize_submit(
             );
         }
     };
+    if p.for_agents
+        && !app
+            .agents()
+            .is_some_and(|(_, a)| a.trusts_mail_issuer(&srv.meta.issuer))
+    {
+        tracing::info!(issuer = %srv.meta.issuer, "agents may not be used with this mail server");
+        p.email = email;
+        return pages::login(
+            &f.request,
+            &p,
+            "Agents cannot be used with the mail server of this address.",
+        );
+    }
     let callback = format!("{base}/callback");
     let h = match mail_host(&app, &srv.meta, &callback).await {
         Ok(h) => h,
@@ -583,20 +619,25 @@ pub async fn authorize_submit(
             );
         }
     };
+    let mut resp = Redirect::to(&url).into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        set_cookie(&base, AUTH_COOKIE, &p.cookie, REQUEST_TTL.as_secs()),
+    );
+    resp
+}
+
+/// A Set-Cookie value; a max_age of 0 deletes the cookie.
+pub fn set_cookie(base: &str, name: &str, value: &str, max_age: u64) -> HeaderValue {
     let secure = if base.starts_with("https://") {
         "; Secure"
     } else {
         ""
     };
-    let cookie = format!(
-        "{AUTH_COOKIE}={}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{secure}",
-        p.cookie,
-        REQUEST_TTL.as_secs()
-    );
-    let mut resp = Redirect::to(&url).into_response();
-    resp.headers_mut()
-        .insert(header::SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
-    resp
+    HeaderValue::from_str(&format!(
+        "{name}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}"
+    ))
+    .expect("names and random tokens are valid in a header")
 }
 
 /// Returns this bridge's registration at the mail authorization server, registering if needed.
@@ -629,7 +670,7 @@ async fn mail_host(app: &App, meta: &mailauth::Meta, callback: &str) -> anyhow::
     Ok(h)
 }
 
-fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get_all(header::COOKIE)
         .iter()
@@ -661,23 +702,24 @@ pub async fn callback(
         return pages::page(
             StatusCode::BAD_REQUEST,
             "Sign-in not started here",
-            "This sign-in did not start in this browser. Start again from your assistant.",
+            "This sign-in did not start in this browser. Start again where you came from.",
             &[],
         );
     }
     let mut resp = finish_callback(&app, st, backend, &base, &p, &q).await;
-    let secure = if base.starts_with("https://") {
-        "; Secure"
-    } else {
-        ""
-    };
-    let clear = format!("{AUTH_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax{secure}");
     resp.headers_mut()
-        .append(header::SET_COOKIE, HeaderValue::from_str(&clear).unwrap());
+        .append(header::SET_COOKIE, set_cookie(&base, AUTH_COOKIE, "", 0));
     resp
 }
 
 impl Pending {
+    pub fn for_agents() -> Self {
+        Self {
+            for_agents: true,
+            ..Default::default()
+        }
+    }
+
     fn issuer_empty(p: &Pending) -> bool {
         p.issuer.is_empty()
     }
@@ -770,18 +812,28 @@ async fn finish_callback(
     let subject = sub
         .or_else(|| (!session.username.is_empty()).then(|| session.username.clone()))
         .unwrap_or_else(|| p.email.clone());
-    let email = if session.username.contains('@') {
+    let own_address = session.username.contains('@');
+    let email = if own_address {
         session.username.to_lowercase()
     } else {
         p.email.clone()
     };
+    // Otherwise the address is only what the person typed, which may be somebody else's.
+    if p.for_agents && !own_address {
+        return redirect_error(
+            p,
+            base,
+            "access_denied",
+            "the mail server does not say which address this mailbox has, which agents need",
+        );
+    }
     let result = async {
         let user_id = st.upsert_user(&p.issuer, &subject).await?;
         let account_id = st
             .save_account(&store::Account {
                 id: String::new(),
                 user_id: user_id.clone(),
-                email,
+                email: email.clone(),
                 issuer: p.issuer.clone(),
                 session_url: p.session_url.clone(),
                 token: mail_token,
@@ -789,6 +841,18 @@ async fn finish_callback(
             })
             .await?;
         backend.forget(&account_id);
+        if own_address {
+            st.address_belongs_to(mail_issuer(&p.issuer), &email, &account_id)
+                .await?;
+        }
+        if p.for_agents {
+            let owner = agents::Owner {
+                account_id,
+                email,
+                issuer: p.issuer.clone(),
+            };
+            return agents::open_page(st, base, &owner).await;
+        }
         let code = random_token("jmcp_c_");
         st.save_code(
             &code,
@@ -804,14 +868,12 @@ async fn finish_callback(
             CODE_TTL,
         )
         .await?;
-        anyhow::Ok(code)
+        tracing::info!(issuer = %p.issuer, client = %p.client_name, "user authorized a client");
+        anyhow::Ok(redirect_with(p, base, &[("code", &code)]))
     }
     .await;
     match result {
-        Ok(code) => {
-            tracing::info!(issuer = %p.issuer, client = %p.client_name, "user authorized a client");
-            redirect_with(p, base, &[("code", &code)])
-        }
+        Ok(resp) => resp,
         Err(e) => {
             tracing::error!("completing authorization: {e:#}");
             redirect_error(p, base, "server_error", "")
