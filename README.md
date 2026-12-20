@@ -311,13 +311,46 @@ cannot be told from ID tokens.
 | Provider | What a service account needs |
 |---|---|
 | Keycloak | Works with the default token type. Add an audience mapper for `JMAP_MCP_AGENT_AUDIENCE`, and keep the `basic` client scope, which adds `sub`. The subject is the id of the client's service account user |
-| Kanidm | Access tokens in the RFC 9068 format, which depends on the client and the version |
+| Kanidm | A service account and the token exchange grant, [as below](#an-agent-with-kanidm). Tokens of the client credentials grant are encrypted and do not work |
 | Auth0 | The RFC 9068 token profile on the API. The subject ends in `@clients` |
 | Authelia | Signed JWT access tokens on the client (`access_token_signed_response_alg`) |
 | Authentik | Not supported: its access tokens have no such mark |
 
-This was tested with a small issuer of our own, not yet with these providers; the table follows
-their documentation and source code.
+The token of Kanidm 1.12.4 was tried. For the others, the table follows their documentation and
+source code; the automated tests use a small issuer of their own.
+
+The provider may be on a private network: the guard against private addresses is for mail servers.
+
+### An agent with Kanidm
+
+In Kanidm the issuer and the audience belong to an OAuth2 client, so one client serves all agents and
+each agent is a service account:
+
+```sh
+kanidm system oauth2 create jmap-mcp "jmap-mcp agents" https://mcp.example.com
+kanidm group create jmap_agents
+kanidm system oauth2 update-scope-map jmap-mcp jmap_agents mail
+kanidm service-account create mail-agent "Mail agent" idm_admins
+kanidm group add-members jmap_agents mail-agent
+kanidm service-account get mail-agent                             # its uuid is the subject
+kanidm service-account api-token generate mail-agent "jmap-mcp"   # the agent keeps this
+```
+
+```sh
+JMAP_MCP_AGENT_ISSUER=https://idm.example.com/oauth2/openid/jmap-mcp
+JMAP_MCP_AGENT_AUDIENCE=jmap-mcp
+JMAP_MCP_AGENTS="Mail agent=<uuid>"
+```
+
+The agent exchanges its API token for an access token, which lasts 15 minutes. Leave out the client's
+secret, which Kanidm refuses here, and name a scope:
+
+```sh
+curl https://idm.example.com/oauth2/token -d client_id=jmap-mcp -d scope=mail \
+  --data-urlencode grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
+  --data-urlencode subject_token_type=urn:ietf:params:oauth:token-type:access_token \
+  --data-urlencode "subject_token=$KANIDM_API_TOKEN"
+```
 
 ## Connecting assistants
 

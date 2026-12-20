@@ -162,7 +162,15 @@ async fn serve(g: &Global, args: ServeArgs) -> anyhow::Result<()> {
         );
         tracing::info!(database = %target.describe(), "database ready");
         let agents = match agents {
-            Some(c) => Some(Arc::new(Agents::new(c, env.clone())?)),
+            Some(c) => {
+                // The issuer is the operator's, not a user's, so it may be on a private network:
+                // outside the guard that keeps mail servers off private addresses.
+                let net = netguard::Options {
+                    allow_private: true,
+                    ..g.net()?
+                };
+                Some(Arc::new(Agents::new(c, Env::new(net))?))
+            }
             None => None,
         };
         if let Some(a) = agents.clone() {
