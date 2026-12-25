@@ -240,8 +240,10 @@ What happens when an assistant connects:
 5. The bridge keeps the mail-server tokens, encrypted in SQLite, and gives the assistant its own
    short-lived tokens, which only work for `/mcp`.
 
-Stalwart supports all of this out of the box: discovery, OAuth with PKCE and dynamic client
-registration. This was tested against Stalwart 1.2.
+Stalwart supports discovery and OAuth with PKCE out of the box, and version 1.2 dynamic client
+registration too. Stalwart 1.3 registers only clients with a loopback or private-scheme redirect. It
+answers `invalid_redirect_uri` to the bridge, and needs a client declared by hand, as below. Both
+versions were tested.
 
 The bridge asks for the mail, calendars, contacts and files scopes (those the authorization server
 advertises). Users who connected before calendar, contact or file support was added must sign in
@@ -255,7 +257,8 @@ Requirements:
   `https://<domain>/.well-known/jmap`.
 
 If a mail server refuses dynamic client registration, declare a client on it with the redirect
-URI `https://mcp.example.com/callback`. Then enter that client at `https://mcp.example.com/admin`.
+URI `https://mcp.example.com/callback`, in Stalwart's web admin under **Management › Directory ›
+OAuth Clients**. Then enter that client at `https://mcp.example.com/admin`.
 The user name is anything; the password is printed by `jmap-rmcp admin-token`, or by
 `docker exec jmap-rmcp jmap-rmcp admin-token`.
 
