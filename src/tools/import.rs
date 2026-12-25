@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use super::{
     MailServer, Stop,
     calendar::{CalContext, event_view},
-    contacts::card_view,
+    contacts::{BookInfo, ContactsContext, NO_NAME, card_name, card_view},
     dialog::Dialog,
     json, tool,
 };
@@ -24,7 +24,7 @@ use crate::jmap::{self, Request, types::GetResponse};
 pub fn import_tool() -> Tool {
     tool::<ImportInput>(
         "import_from_email",
-        "Add the calendar (.ics, e.g. a flight, hotel or meeting invitation) and contact (.vcf) attachments of an email to the calendar and address book. Events already in the calendar (same UID) are updated, so a schedule change or cancellation from the same sender replaces the old version. Imported events are private copies: no reply or invitation is sent. When the email has no such attachment, read it with get_email and use create_event or create_contact instead.".into(),
+        "Add the calendar (.ics, e.g. a flight, hotel or meeting invitation) and contact (.vcf) attachments of an email to the calendar and address book. Events already in the calendar (same UID) are updated, so a schedule change or cancellation from the same sender replaces the old version. Imported events are private copies: no reply or invitation is sent. A contact the address book has already is left alone, so a whole address book can be imported, and imported again. When the email has no such attachment, read it with get_email and use create_event or create_contact instead.".into(),
         ToolAnnotations::with_title("Import from email").destructive(false).idempotent(true).open_world(true),
     )
 }
@@ -62,6 +62,7 @@ struct Part {
     blob_id: String,
     name: String,
     kind: Kind,
+    size: u64,
 }
 
 fn kind_of(content_type: &str, name: &str) -> Option<Kind> {
@@ -122,6 +123,7 @@ fn find_parts(structure: &Value, out: &mut Vec<Part>) {
             blob_id: blob.to_string(),
             name: name.to_string(),
             kind,
+            size: structure["size"].as_u64().unwrap_or_default(),
         });
     }
 }
@@ -300,12 +302,6 @@ impl MailServer {
                 ));
             }
             let book = con.book(input.address_book.as_deref()).await?;
-            let names: HashMap<String, String> = con
-                .books()
-                .await?
-                .into_iter()
-                .map(|b| (b.id, b.name))
-                .collect();
             let blobs = copy_blobs(&con.acct.client, &m.id, &con.id, &card_parts).await?;
             let mut r = Request::new();
             let p = r.invoke(
@@ -313,48 +309,255 @@ impl MailServer {
                 json!({"accountId": con.id, "blobIds": blobs}),
             );
             let parsed = con.c().call(r).await?.get::<Value>(&p)?;
+            let mut cards = Vec::new();
             for (part, blob) in card_parts.iter().zip(&blobs) {
-                let cards = parsed["parsed"][blob]
+                let found = parsed["parsed"][blob]
                     .as_array()
                     .cloned()
                     .unwrap_or_default();
-                if cards.is_empty() {
-                    results.push(json!({"file": part.name, "action": "skipped", "reason": "no contact could be read from this file"}));
-                    continue;
+                if found.is_empty() {
+                    let mut why = "no contact could be read from this file".to_string();
+                    if part.size > LARGE_FILE {
+                        let mb = part.size as f64 / 1e6;
+                        why += &format!(
+                            " of {mb:.1} MB: a mail server reads files up to a limit (10 MB at Stalwart), so it has to come in parts, or without the photos"
+                        );
+                    }
+                    results.push(json!({"file": part.name, "action": "skipped", "reason": why}));
                 }
-                for mut card in cards {
-                    if let Some(o) = card.as_object_mut() {
-                        o.retain(|k, v| {
-                            !v.is_null()
-                                && !matches!(
-                                    k.as_str(),
-                                    "id" | "addressBookIds" | "vCard" | "blobId"
-                                )
-                        });
-                    }
-                    let emails: Vec<String> = card["emails"]
-                        .as_object()
-                        .into_iter()
-                        .flat_map(|e| e.values())
-                        .filter_map(|e| e["address"].as_str().map(str::to_owned))
-                        .collect();
-                    if let Some(existing) = con.with_emails(&emails).await?.into_iter().next() {
-                        results.push(json!({"kind": "contact", "action": "exists",
-                            "reason": "a contact with this email address exists; use update_contact to add details",
-                            "contact": card_view(&existing, &names, false)}));
-                        continue;
-                    }
-                    card["addressBookIds"] = json!({book.id.clone(): true});
-                    if card.get("@type").is_none() {
-                        card["@type"] = "Card".into();
-                    }
-                    let id = con.create(card).await?;
-                    results.push(json!({"kind": "contact", "action": "created", "contact": card_view(&con.card(&id).await?, &names, false)}));
-                }
+                cards.extend(found.into_iter().map(own_card));
+            }
+            if !cards.is_empty() {
+                results.extend(import_cards(&con, &book, cards).await?);
             }
         }
         json(&json!({"account": m.acct.email, "email": email["subject"], "results": results}))
     }
+}
+
+/// Contacts created in one call, and about how large that call may be: a photo is part of its
+/// card, and a server refuses a request over its limit (10 MB at Stalwart).
+const BATCH: usize = 100;
+const BATCH_BYTES: usize = 4 << 20;
+/// A file this large may be more than the server reads.
+const LARGE_FILE: u64 = 5_000_000;
+/// An import of more contacts than this names them, instead of showing each.
+const SHOWN: usize = 25;
+
+/// A parsed card without what belongs to the file or is for the server to set.
+fn own_card(mut card: Value) -> Value {
+    if let Some(o) = card.as_object_mut() {
+        o.retain(|k, v| {
+            !v.is_null() && !matches!(k.as_str(), "id" | "addressBookIds" | "vCard" | "blobId")
+        });
+    }
+    if card.get("@type").is_none() {
+        card["@type"] = "Card".into();
+    }
+    card
+}
+
+/// Where a card is already: in the address book, or earlier in the same import.
+#[derive(Default)]
+struct Known {
+    uids: HashMap<String, usize>,
+    emails: HashMap<String, usize>,
+    phones: HashMap<(String, String), usize>,
+}
+
+impl Known {
+    /// A card is a known one when it has its UID or one of its email addresses. A card without
+    /// an address, as many on a phone are, is known by its name and a phone number.
+    fn find(&self, card: &Value) -> Option<usize> {
+        if let Some(i) = card["uid"].as_str().and_then(|u| self.uids.get(u)) {
+            return Some(*i);
+        }
+        let emails = email_keys(card);
+        if emails.is_empty() {
+            return phone_keys(card)
+                .iter()
+                .find_map(|k| self.phones.get(k).copied());
+        }
+        emails.iter().find_map(|e| self.emails.get(e).copied())
+    }
+
+    fn add(&mut self, card: &Value, at: usize) {
+        if let Some(u) = card["uid"].as_str() {
+            self.uids.entry(u.to_string()).or_insert(at);
+        }
+        for e in email_keys(card) {
+            self.emails.entry(e).or_insert(at);
+        }
+        for k in phone_keys(card) {
+            self.phones.entry(k).or_insert(at);
+        }
+    }
+}
+
+fn email_keys(card: &Value) -> Vec<String> {
+    let all = card["emails"].as_object().into_iter();
+    all.flat_map(|m| m.values())
+        .filter_map(|e| Some(e["address"].as_str()?.trim().to_lowercase()))
+        .filter(|a| !a.is_empty())
+        .collect()
+}
+
+/// The name with each phone number, or the name alone when the card has no address either.
+fn phone_keys(card: &Value) -> Vec<(String, String)> {
+    let name = card_name(card);
+    let named = name != NO_NAME;
+    let name = name.to_lowercase();
+    let all = card["phones"].as_object().into_iter();
+    let mut out: Vec<(String, String)> = all
+        .flat_map(|m| m.values())
+        .filter_map(|p| p["number"].as_str())
+        .map(|n| n.chars().filter(char::is_ascii_digit).collect::<String>())
+        .filter(|n| !n.is_empty())
+        .map(|n| (name.clone(), n))
+        .collect();
+    if out.is_empty() && named && email_keys(card).is_empty() {
+        out.push((name, String::new()));
+    }
+    out
+}
+
+/// Splits what is to be created into calls of at most BATCH cards and about BATCH_BYTES.
+fn batches(cards: Vec<(usize, Value)>) -> Vec<Vec<(usize, Value)>> {
+    let mut out: Vec<Vec<(usize, Value)>> = Vec::new();
+    let mut size = 0;
+    for (at, card) in cards {
+        let n = card.to_string().len();
+        match out.last_mut() {
+            Some(b) if b.len() < BATCH && size + n <= BATCH_BYTES => {
+                size += n;
+                b.push((at, card));
+            }
+            _ => {
+                size = n;
+                out.push(vec![(at, card)]);
+            }
+        }
+    }
+    out
+}
+
+/// Adds cards to an address book and says what became of each. The server is not asked about
+/// one card at a time: an address book is hundreds of them, and servers limit the requests.
+/// When it stops answering on the way, the result says which contacts were added.
+async fn import_cards(
+    con: &ContactsContext,
+    book: &BookInfo,
+    cards: Vec<Value>,
+) -> Result<Vec<Value>, Stop> {
+    let view = |c: &Value| card_view(c, &HashMap::new(), false);
+    // What the address book has, and then what this import adds to it.
+    let mut there: Vec<Value> = Vec::new();
+    let mut known = Known::default();
+    for c in con.list_in(&book.account).await? {
+        known.add(&c, there.len());
+        there.push(view(&c));
+    }
+    let had = there.len();
+    let mut places = Vec::new();
+    let mut new = Vec::new();
+    for card in cards {
+        let at = known.find(&card).unwrap_or(there.len());
+        // A card met twice is new only once.
+        places.push((at, at == there.len()));
+        if at == there.len() {
+            known.add(&card, at);
+            there.push(view(&card));
+            new.push((at, card));
+        }
+    }
+
+    let mut problems: HashMap<usize, (&str, String)> = HashMap::new();
+    let mut stopped: Option<String> = None;
+    for batch in batches(new) {
+        let (at, cards): (Vec<usize>, Vec<Value>) = batch.into_iter().unzip();
+        if stopped.is_none() {
+            match con.create_all(book, cards).await {
+                Ok(made) => {
+                    for (at, made) in at.into_iter().zip(made) {
+                        match made {
+                            Ok(id) => there[at]["id"] = id.into(),
+                            Err(e) => {
+                                problems.insert(at, ("refused", e));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // Nothing is added yet, so there is nothing to tell but this.
+                Err(e) if at.first() == Some(&had) => return Err(e.into()),
+                Err(e) => {
+                    let e = format!("{e:#}");
+                    let e = e.trim_end_matches('.');
+                    stopped = Some(format!("{e}; import again later to add the rest"));
+                }
+            }
+        }
+        for at in at {
+            let why = stopped.clone().unwrap_or_default();
+            problems.insert(at, ("not_added", why));
+        }
+    }
+    let outcomes = places
+        .into_iter()
+        .map(|(at, new)| {
+            let (action, reason) = match problems.get(&at) {
+                Some((action, why)) => (*action, Some(why.clone())),
+                None if new => ("created", None),
+                None => (
+                    "exists",
+                    Some(
+                        "the address book has this contact; use update_contact to add details"
+                            .into(),
+                    ),
+                ),
+            };
+            (action, reason, there[at].clone())
+        })
+        .collect();
+    Ok(told(outcomes))
+}
+
+/// The results of an import: each contact, or for a whole address book how many and who.
+fn told(outcomes: Vec<(&str, Option<String>, Value)>) -> Vec<Value> {
+    if outcomes.len() <= SHOWN {
+        return outcomes
+            .into_iter()
+            .map(|(action, reason, contact)| {
+                let mut v = json!({"kind": "contact", "action": action, "contact": contact});
+                if let Some(r) = reason {
+                    v["reason"] = r.into();
+                }
+                v
+            })
+            .collect();
+    }
+    let mut groups: Vec<(&str, Option<String>, Vec<Value>)> = Vec::new();
+    for (action, reason, contact) in outcomes {
+        let name = contact["name"].clone();
+        match groups
+            .iter_mut()
+            .find(|(a, r, _)| *a == action && *r == reason)
+        {
+            Some((_, _, names)) => names.push(name),
+            None => groups.push((action, reason, vec![name])),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(action, reason, names)| {
+            let mut v =
+                json!({"kind": "contacts", "action": action, "count": names.len(), "names": names});
+            if let Some(r) = reason {
+                v["reason"] = r.into();
+            }
+            v
+        })
+        .collect()
 }
 
 /// Makes blobs of the mail account readable in another account (Blob/copy), when they differ.
@@ -530,5 +733,98 @@ mod tests {
         assert!(!p.contains_key("title") && !p.contains_key("uid") && !p.contains_key("alerts"));
         assert!(is_cancelled(&json!({"status": "cancelled"}), None));
         assert!(is_cancelled(&json!({}), Some("cancel")));
+    }
+
+    fn card(name: &str, emails: &[&str], numbers: &[&str]) -> Value {
+        let entries = |field: &str, all: &[&str]| -> Map<String, Value> {
+            let all = all.iter().enumerate();
+            all.map(|(i, v)| (format!("k{i}"), json!({ field: v })))
+                .collect()
+        };
+        let mut c = json!({"@type": "Card", "name": {"full": name}});
+        if !emails.is_empty() {
+            c["emails"] = entries("address", emails).into();
+        }
+        if !numbers.is_empty() {
+            c["phones"] = entries("number", numbers).into();
+        }
+        c
+    }
+
+    #[test]
+    fn known_contacts() {
+        let mut known = Known::default();
+        let mut frank = card("Frank Example", &["Frank@Example.org"], &["+47 911 22 333"]);
+        frank["uid"] = "u1".into();
+        known.add(&frank, 0);
+        known.add(&card("Kari Nordmann", &[], &["+47 900 00 001"]), 1);
+        known.add(&card("Granny", &[], &[]), 2);
+
+        // By the UID, whatever else has changed.
+        let mut moved = card("F. Example", &["frank@new.example"], &[]);
+        moved["uid"] = "u1".into();
+        assert_eq!(known.find(&moved), Some(0));
+        // By an address, in any case.
+        let again = card("Frank E", &["x@example.org", " frank@example.ORG"], &[]);
+        assert_eq!(known.find(&again), Some(0));
+        // A new address is news about somebody, not a contact to leave out.
+        let other = card(
+            "Frank Example",
+            &["frank@home.example"],
+            &["+47 911 22 333"],
+        );
+        assert_eq!(known.find(&other), None);
+        // Without an address: by the name and a number, however it is written.
+        let phone = card("kari nordmann", &[], &["22 33 44 55", "tel:+4790000001"]);
+        assert_eq!(known.find(&phone), Some(1));
+        let namesake = card("Kari Nordmann", &[], &["+47 900 00 002"]);
+        assert_eq!(known.find(&namesake), None);
+        assert_eq!(known.find(&card("Granny", &[], &[])), Some(2));
+        // Two cards that name nobody may be two people.
+        known.add(&card("", &[], &[]), 3);
+        assert_eq!(known.find(&card("", &[], &[])), None);
+    }
+
+    #[test]
+    fn batches_by_count_and_size() {
+        let small = |n: usize| (0..n).map(|i| (i, json!({"n": i}))).collect::<Vec<_>>();
+        let sizes = |b: Vec<Vec<(usize, Value)>>| b.iter().map(Vec::len).collect::<Vec<_>>();
+        assert!(batches(vec![]).is_empty());
+        assert_eq!(sizes(batches(small(BATCH))), [BATCH]);
+        assert_eq!(sizes(batches(small(2 * BATCH + 1))), [BATCH, BATCH, 1]);
+        // Photos: two of these fit in one call, and one over the limit goes alone.
+        let photo = |n: usize| json!({"media": {"p": {"uri": "x".repeat(n)}}});
+        let (half, whole) = (photo(BATCH_BYTES / 2 - 100), photo(BATCH_BYTES + 1));
+        let cards = [&half, &half, &half, &whole, &half].into_iter().cloned();
+        assert_eq!(sizes(batches(cards.enumerate().collect())), [2, 1, 1, 1]);
+    }
+
+    #[test]
+    fn telling_what_became_of_them() {
+        let who = |i: usize| json!({"id": format!("c{i}"), "name": format!("N{i}")});
+        let few = told(vec![
+            ("created", None, who(0)),
+            ("exists", Some("there".into()), who(1)),
+        ]);
+        assert_eq!(
+            few[0],
+            json!({"kind": "contact", "action": "created", "contact": who(0)})
+        );
+        assert_eq!(few[1]["reason"], "there");
+        let many = told(
+            (0..SHOWN + 1)
+                .map(|i| match i {
+                    0 => ("exists", Some("there".into()), who(i)),
+                    _ => ("created", None, who(i)),
+                })
+                .collect(),
+        );
+        assert_eq!(many.len(), 2);
+        assert_eq!(
+            many[0],
+            json!({"kind": "contacts", "action": "exists", "count": 1, "names": ["N0"], "reason": "there"})
+        );
+        assert_eq!(many[1]["count"], SHOWN);
+        assert_eq!(many[1]["names"][0], "N1");
     }
 }

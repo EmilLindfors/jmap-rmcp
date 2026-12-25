@@ -235,6 +235,11 @@ pub struct BookInfo {
     pub may_write: bool,
 }
 
+/// Contacts read in one call when an account is listed; servers allow at least this many.
+const PAGE: usize = 500;
+/// Contacts looked through, at most, to find one.
+const MAX_LISTED: usize = 10_000;
+
 impl ContactsContext {
     /// Only the user's own address books.
     pub fn primary(acct: Account, id: String) -> Self {
@@ -498,14 +503,10 @@ impl ContactsContext {
         )))
     }
 
-    /// Contacts having one of these email addresses (case-insensitive). The server's email
-    /// filter goes through the full-text index, which servers such as Stalwart update a few
-    /// seconds after a write, so contacts not found that way are looked for by listing them.
-    pub async fn with_emails(&self, emails: &[String]) -> anyhow::Result<Vec<Value>> {
-        self.with_emails_in(&self.id.clone(), emails).await
-    }
-
-    /// Like with_emails, in one account.
+    /// Contacts of one account having one of these email addresses (case-insensitive). The
+    /// server's email filter goes through the full-text index, which servers such as Stalwart
+    /// update a few seconds after a write, so contacts not found that way are looked for by
+    /// listing them.
     pub async fn with_emails_in(
         &self,
         account: &str,
@@ -541,21 +542,9 @@ impl ContactsContext {
         if !found.is_empty() {
             return Ok(found);
         }
-        const PAGE: usize = 500;
         let mut position = 0;
-        while position < 10_000 {
-            let mut r = Request::new();
-            let q = r.invoke(
-                "ContactCard/query",
-                json!({"accountId": account, "position": position, "limit": PAGE}),
-            );
-            let g = r.invoke(
-                "ContactCard/get",
-                json!({"accountId": account, "#ids": {"resultOf": q, "name": "ContactCard/query", "path": "/ids"},
-                       "properties": ["id", "emails"]}),
-            );
-            let resp = self.c().call(r).await?;
-            let list = resp.get::<GetResponse<Value>>(&g)?.list;
+        while position < MAX_LISTED {
+            let list = self.page(account, position, &["id", "emails"]).await?;
             let n = list.len();
             let hits: Vec<String> = list
                 .iter()
@@ -572,7 +561,95 @@ impl ContactsContext {
         }
         Ok(vec![])
     }
+
+    /// One page of an account's contacts, with the ids the server gives them.
+    async fn page(
+        &self,
+        account: &str,
+        position: usize,
+        properties: &[&str],
+    ) -> anyhow::Result<Vec<Value>> {
+        let mut r = Request::new();
+        let q = r.invoke(
+            "ContactCard/query",
+            json!({"accountId": account, "position": position, "limit": PAGE}),
+        );
+        let g = r.invoke(
+            "ContactCard/get",
+            json!({"accountId": account, "#ids": {"resultOf": q, "name": "ContactCard/query", "path": "/ids"},
+                   "properties": properties}),
+        );
+        Ok(self.c().call(r).await?.get::<GetResponse<Value>>(&g)?.list)
+    }
+
+    /// The contacts of one account, with shown ids and what card_view shows of them in short.
+    /// Photos stay on the server.
+    pub async fn list_in(&self, account: &str) -> anyhow::Result<Vec<Value>> {
+        let mut out = Vec::new();
+        let mut position = 0;
+        while position < MAX_LISTED {
+            let list = self
+                .page(
+                    account,
+                    position,
+                    &[
+                        "id",
+                        "uid",
+                        "kind",
+                        "name",
+                        "emails",
+                        "phones",
+                        "organizations",
+                        "anniversaries",
+                    ],
+                )
+                .await?;
+            let n = list.len();
+            out.extend(list.into_iter().map(|c| self.show_card(account, c)));
+            if n < PAGE {
+                break;
+            }
+            position += PAGE;
+        }
+        Ok(out)
+    }
+
+    /// Creates contacts in one address book with one call. For each, in order: its shown id, or
+    /// why the server refused it.
+    pub async fn create_all(
+        &self,
+        book: &BookInfo,
+        cards: Vec<Value>,
+    ) -> anyhow::Result<Vec<Result<String, String>>> {
+        let n = cards.len();
+        let create: Map<String, Value> = cards
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut card)| {
+                card["addressBookIds"] = json!({book.raw_id.clone(): true});
+                (format!("k{i}"), card)
+            })
+            .collect();
+        let mut r = Request::new();
+        let s = r.invoke(
+            "ContactCard/set",
+            json!({"accountId": book.account, "create": create}),
+        );
+        let resp = self.c().call(r).await?.get::<Value>(&s)?;
+        Ok((0..n)
+            .map(|i| {
+                let k = format!("k{i}");
+                match resp["created"][&k]["id"].as_str() {
+                    Some(id) => Ok(self.qualify(&book.account, id)),
+                    None => Err(set_error_text(&resp["notCreated"][&k])),
+                }
+            })
+            .collect())
+    }
 }
+
+/// Shown for a card that names nobody.
+pub const NO_NAME: &str = "(no name)";
 
 /// The display name of a card.
 pub fn card_name(c: &Value) -> String {
@@ -599,7 +676,7 @@ pub fn card_name(c: &Value) -> String {
     c["emails"]
         .as_object()
         .and_then(|e| e.values().find_map(|v| v["address"].as_str()))
-        .unwrap_or("(no name)")
+        .unwrap_or(NO_NAME)
         .to_string()
 }
 

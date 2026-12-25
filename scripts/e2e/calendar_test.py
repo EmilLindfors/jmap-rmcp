@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Calendar and contacts against the static-mode server: an airline booking email (with schedule
-change and cancellation), an inline invitation, a vCard, and birthdays."""
+change and cancellation), an inline invitation, a vCard, a whole address book, and birthdays."""
 import base64, json, ssl, sys, urllib.request
 
 sys.path.insert(0, '.')
@@ -23,7 +23,7 @@ def raw(url, body=None, ctype="application/json"):
 
 
 def jmap(calls):
-    body = {"using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"], "methodCalls": calls}
+    body = {"using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:contacts"], "methodCalls": calls}
     return raw(BASE + "/jmap/", json.dumps(body).encode())["methodResponses"]
 
 
@@ -122,6 +122,42 @@ ORG:Example Logistics
 END:VCARD
 --mix--
 """)
+PEOPLE = 400
+
+
+def phone_card(i, name="Person"):
+    """A contact as an iPhone exports it: no UID, and one in three has no email address."""
+    lines = ["BEGIN:VCARD", "VERSION:3.0", "PRODID:-//Apple Inc.//iPhone OS 26.6//EN", f"N:{name}{i:03d};Test;;;",
+             f"FN:Test {name}{i:03d}", f"TEL;type=CELL;type=VOICE;type=pref:+47 900 {i // 1000:02d} {i % 1000:03d}"]
+    if i % 3:
+        lines += [f"item1.EMAIL;type=INTERNET;type=pref:person{i:03d}@example.org", "item1.X-ABLabel:_$!<Home>!$_"]
+    return "\n".join(lines + ["END:VCARD"])
+
+
+# Everybody once, one of them twice under another name, and Frank, whose card came by itself.
+people = [phone_card(i) for i in range(PEOPLE)] + [phone_card(1, "Double"), """BEGIN:VCARD
+VERSION:3.0
+FN:Frank from work
+EMAIL:frank@example.org
+END:VCARD"""]
+address_book = seed("""From: Alice <alice@example.test>
+To: alice@example.test
+Subject: My contacts
+Date: Sun, 13 Dec 2026 12:30:00 +0000
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="mix"
+
+--mix
+Content-Type: text/plain; charset=utf-8
+
+Everybody.
+--mix
+Content-Type: text/vcard; name="Contacts.vcf"
+Content-Disposition: attachment; filename="Contacts.vcf"
+
+""" + "\n".join(people) + """
+--mix--
+""")
 plain = seed("""From: Example Rail <tickets@rail.example>
 To: alice@example.test
 Subject: Your train ticket
@@ -195,13 +231,27 @@ assert not c("update_contact", {"id": fid, "add_birthday_event": True})["birthda
 r = c("search_contacts", {"email": "frank@example.org"})
 assert r["contacts"][0]["phones"][0]["label"] == "mobile"
 
-# 7. A contact from scratch with birthday, no duplicates by email.
+# 7. A whole address book: a call for each contact would meet the server's rate limit.
+contacts = lambda: jmap([["ContactCard/query", {"accountId": acct, "limit": 1000, "calculateTotal": True}, "q"]])[0][1]
+before = contacts()["total"]
+r = c("import_from_email", {"email_id": address_book})
+assert [(x["action"], x["count"]) for x in r["results"]] == [("created", PEOPLE), ("exists", 2)], r
+assert r["results"][1]["names"] == ["Test Person001", "Frank Example"], r["results"][1]
+assert contacts()["total"] == before + PEOPLE
+# The same file again adds nobody, also not those without an address.
+r = c("import_from_email", {"email_id": address_book})
+assert [(x["action"], x["count"]) for x in r["results"]] == [("exists", PEOPLE + 2)], r
+assert contacts()["total"] == before + PEOPLE
+gone = [i for i in contacts()["ids"] if i != fid]
+jmap([["ContactCard/set", {"accountId": acct, "destroy": gone}, "s"]])
+
+# 8. A contact from scratch with birthday, no duplicates by email.
 r = c("create_contact", {"given_name": "Grace", "surname": "Hopper", "emails": [{"address": "grace@example.org", "label": "work"}],
                          "birthday": "1906-12-09", "add_birthday_event": True})
 assert r["created"] and r["birthday_event"]["created"], r
 assert not c("create_contact", {"full_name": "G. Hopper", "emails": [{"address": "GRACE@example.org"}]})["created"]
 
-# 8. Deleting needs confirmation.
+# 9. Deleting needs confirmation.
 c("delete_event", {"ids": [out["id"]]}, ok=False)
 assert c("delete_event", {"ids": [out["id"]], "confirm": True})["destroyed"] == 1
 print("calendar_test: ok")

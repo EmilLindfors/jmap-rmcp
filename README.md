@@ -93,7 +93,7 @@ From an email:
 
 | Tool | What it does |
 |---|---|
-| `import_from_email` | Reads `.ics` and `.vcf` attachments (or inline invitations) of an email. Events are matched by UID: a new booking is created, a schedule change updates the same event (keeping the user's reminders), an older copy is left alone and a cancellation marks the event cancelled. Imported events are private copies: attendees and organizer are dropped and no invitations or replies are sent. vCards whose email address is already known are reported, not duplicated |
+| `import_from_email` | Reads `.ics` and `.vcf` attachments (or inline invitations) of an email. Events are matched by UID: a new booking is created, a schedule change updates the same event (keeping the user's reminders), an older copy is left alone and a cancellation marks the event cancelled. Imported events are private copies: attendees and organizer are dropped and no invitations or replies are sent. A contact the address book has already is reported, not duplicated: one with the same UID or email address or, for a vCard without an address, the same name and phone number. Contacts are created up to a hundred at a time, so a whole address book fits within a server's rate limit |
 
 For agents run on a schedule:
 
@@ -515,7 +515,8 @@ instances sharing PostgreSQL. It runs the following against both modes:
   allowing it on the page, two people kept apart, every refusal, withdrawal, and a restart after the
   mail server rotated its tokens;
 - the calendar and contact flow: importing an airline booking, its schedule change and its
-  cancellation, an inline invitation and a vCard; creating events and contacts; birthdays;
+  cancellation, an inline invitation, a vCard and an address book of 400 contacts; creating events
+  and contacts; birthdays;
 - `whats_new`: new mail without drafts and sent mail, redelivery until `mark_handled`, paging, a
   checkpoint following one folder, and calendar and contact changes.
 
