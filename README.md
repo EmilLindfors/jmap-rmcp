@@ -93,7 +93,7 @@ From an email:
 
 | Tool | What it does |
 |---|---|
-| `import_from_email` | Reads `.ics` and `.vcf` attachments (or inline invitations) of an email. Events are matched by UID: a new booking is created, a schedule change updates the same event (keeping the user's reminders), an older copy is left alone and a cancellation marks the event cancelled. Imported events are private copies: attendees and organizer are dropped and no invitations or replies are sent. vCards whose email address is already known are reported, not duplicated |
+| `import_from_email` | Reads `.ics` and `.vcf` attachments (or inline invitations) of an email. Events are matched by UID: a new booking is created, a schedule change updates the same event (keeping the user's reminders), an older copy is left alone and a cancellation marks the event cancelled. Imported events are private copies: attendees and organizer are dropped and no invitations or replies are sent. A contact the address book has already is reported, not duplicated: one with the same UID or email address or, for a vCard without an address, the same name and phone number. Contacts are created up to a hundred at a time, so a whole address book fits within a server's rate limit |
 
 For agents run on a schedule:
 
@@ -240,8 +240,10 @@ What happens when an assistant connects:
 5. The bridge keeps the mail-server tokens, encrypted in SQLite, and gives the assistant its own
    short-lived tokens, which only work for `/mcp`.
 
-Stalwart supports all of this out of the box: discovery, OAuth with PKCE and dynamic client
-registration. This was tested against Stalwart 1.2.
+Stalwart supports discovery and OAuth with PKCE out of the box, and version 1.2 dynamic client
+registration too. Stalwart 1.3 registers only clients with a loopback or private-scheme redirect. It
+answers `invalid_redirect_uri` to the bridge, and needs a client declared by hand, as below. Both
+versions were tested.
 
 The bridge asks for the mail, calendars, contacts and files scopes (those the authorization server
 advertises). Users who connected before calendar, contact or file support was added must sign in
@@ -255,7 +257,8 @@ Requirements:
   `https://<domain>/.well-known/jmap`.
 
 If a mail server refuses dynamic client registration, declare a client on it with the redirect
-URI `https://mcp.example.com/callback`. Then enter that client at `https://mcp.example.com/admin`.
+URI `https://mcp.example.com/callback`, in Stalwart's web admin under **Management › Directory ›
+OAuth Clients**. Then enter that client at `https://mcp.example.com/admin`.
 The user name is anything; the password is printed by `jmap-rmcp admin-token`, or by
 `docker exec jmap-rmcp jmap-rmcp admin-token`.
 
@@ -515,7 +518,8 @@ instances sharing PostgreSQL. It runs the following against both modes:
   allowing it on the page, two people kept apart, every refusal, withdrawal, and a restart after the
   mail server rotated its tokens;
 - the calendar and contact flow: importing an airline booking, its schedule change and its
-  cancellation, an inline invitation and a vCard; creating events and contacts; birthdays;
+  cancellation, an inline invitation, a vCard and an address book of 400 contacts; creating events
+  and contacts; birthdays;
 - `whats_new`: new mail without drafts and sent mail, redelivery until `mark_handled`, paging, a
   checkpoint following one folder, and calendar and contact changes.
 
